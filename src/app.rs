@@ -10,7 +10,7 @@ use eframe::egui;
 use crate::gifs::{AnimationFrame, Gifs};
 use crate::niri;
 use crate::state::{
-    read_state, start_watcher, write_preset_request, write_project_window_position,
+    read_state, start_watcher, try_read_state, write_preset_request, write_project_window_position,
     CompanionAgentDetail, CompanionConfigState, CompanionKnownProject, CompanionPresetRequest,
     CompanionPresetState, SessionInfo, WindowPositionState,
 };
@@ -714,6 +714,7 @@ pub struct CompanionApp {
     office_project: Option<String>,
     office_anchor: Option<OfficeAnchor>,
     office_dirty: bool,
+    office_reports_enabled: bool,
 }
 
 impl CompanionApp {
@@ -794,67 +795,79 @@ impl CompanionApp {
             office_project: None,
             office_anchor: None,
             office_dirty: true,
+            // Enable once approved report assets load in Art.
+            office_reports_enabled: false,
         }
     }
 
     fn poll(&mut self) -> bool {
         if self.rx.try_recv().is_ok() {
             while self.rx.try_recv().is_ok() {}
-            let state = read_state(&self.state_path);
-            let mut next_sessions = state.sessions;
-            let has_modern_config = state.config.is_some();
-            retain_alive_sessions(&mut next_sessions, has_modern_config, is_pid_alive);
-            self.office_dirty = true;
-            self.sessions = next_sessions;
-            self.has_modern_config = has_modern_config;
-            let clear_pending = self
-                .pending_preset_request
-                .as_ref()
-                .map(|pending| pending_preset_request_should_clear(&self.sessions, pending))
-                .unwrap_or(false);
-            if clear_pending {
-                self.pending_preset_request = None;
-            }
-            self.known_projects = state.known_projects;
-            let owned_config = config_for_owner(
-                &self.sessions,
-                self.owner_session_id.as_deref(),
-                state.config.as_ref(),
-            );
-            crate::log::debug(format!(
-                "state update owner={:?} sessions={} global_config={:?} owned_config={:?}",
-                self.owner_session_id,
-                self.sessions.len(),
-                state.config,
-                owned_config
-            ));
-            let mut next_window_positions = state.window_positions;
-            self.pending_window_positions
-                .retain(|project, (pending_position, _generation)| {
-                    if next_window_positions.get(project) == Some(pending_position) {
-                        false
-                    } else {
-                        next_window_positions.insert(project.clone(), *pending_position);
-                        true
+            match try_read_state(&self.state_path) {
+                Ok(state) => {
+                    let mut next_sessions = state.sessions;
+                    let has_modern_config = state.config.is_some();
+                    retain_alive_sessions(&mut next_sessions, has_modern_config, is_pid_alive);
+                    self.office_dirty = true;
+                    self.sessions = next_sessions;
+                    self.has_modern_config = has_modern_config;
+                    let clear_pending = self
+                        .pending_preset_request
+                        .as_ref()
+                        .map(|pending| pending_preset_request_should_clear(&self.sessions, pending))
+                        .unwrap_or(false);
+                    if clear_pending {
+                        self.pending_preset_request = None;
                     }
-                });
-            self.window_positions = next_window_positions;
-            self.project_keys
-                .retain(|cwd, _| self.sessions.iter().any(|session| &session.cwd == cwd));
-            let next_config = config_key(owned_config);
-            let config_changed = self.applied_config != next_config;
-            if config_changed {
-                apply_config(
-                    next_config.as_ref(),
-                    &mut self.position,
-                    &mut self.size,
-                    &mut self.gif_pack,
-                    &mut self.loop_style,
-                    &mut self.speed,
-                );
-                self.applied_config = next_config;
+                    self.known_projects = state.known_projects;
+                    let owned_config = config_for_owner(
+                        &self.sessions,
+                        self.owner_session_id.as_deref(),
+                        state.config.as_ref(),
+                    );
+                    crate::log::debug(format!(
+                        "state update owner={:?} sessions={} global_config={:?} owned_config={:?}",
+                        self.owner_session_id,
+                        self.sessions.len(),
+                        state.config,
+                        owned_config
+                    ));
+                    let mut next_window_positions = state.window_positions;
+                    self.pending_window_positions.retain(
+                        |project, (pending_position, _generation)| {
+                            if next_window_positions.get(project) == Some(pending_position) {
+                                false
+                            } else {
+                                next_window_positions.insert(project.clone(), *pending_position);
+                                true
+                            }
+                        },
+                    );
+                    self.window_positions = next_window_positions;
+                    self.project_keys
+                        .retain(|cwd, _| self.sessions.iter().any(|session| &session.cwd == cwd));
+                    let next_config = config_key(owned_config);
+                    let config_changed = self.applied_config != next_config;
+                    if config_changed {
+                        apply_config(
+                            next_config.as_ref(),
+                            &mut self.position,
+                            &mut self.size,
+                            &mut self.gif_pack,
+                            &mut self.loop_style,
+                            &mut self.speed,
+                        );
+                        self.applied_config = next_config;
+                    }
+                    return config_changed;
+                }
+                Err(err) => {
+                    crate::log::debug(format!(
+                        "state read failed path={:?}: {err}",
+                        self.state_path
+                    ));
+                }
             }
-            return config_changed;
         }
 
         self.office_dirty |=
@@ -868,6 +881,51 @@ impl CompanionApp {
             self.pending_preset_request = None;
         }
         false
+    }
+
+    fn sync_office(&mut self, office_mode: bool, now: f64) {
+        if !office_mode {
+            self.office.reset_reports();
+            self.office_dirty = true;
+            return;
+        }
+
+        let mut scope_changed = false;
+        if self
+            .office_project
+            .as_ref()
+            .is_some_and(|cwd| !self.sessions.iter().any(|s| &s.cwd == cwd))
+        {
+            self.office_project = None;
+            scope_changed = true;
+        }
+
+        if !self.office_reports_enabled {
+            let had_reserved = self.office.seats()[office::RESIDENT_COUNT..]
+                .iter()
+                .any(|seat| seat.agent.is_some() && !seat.is_active());
+            self.office.reset_reports();
+            if self.office_dirty || scope_changed || had_reserved {
+                self.office
+                    .reseat(&self.sessions, self.office_project.as_deref());
+                self.office_dirty = false;
+            }
+            return;
+        }
+
+        if self.office_dirty || scope_changed {
+            if scope_changed {
+                self.office.reset_reports();
+            }
+            self.office
+                .update_sessions(&self.sessions, self.office_project.as_deref());
+            self.office_dirty = false;
+        }
+
+        if self.office.advance_reports(now, self.speed) {
+            self.office
+                .reseat(&self.sessions, self.office_project.as_deref());
+        }
     }
 
     fn update_screen_from_ctx(&mut self, ctx: &egui::Context) {
@@ -1014,24 +1072,12 @@ impl eframe::App for CompanionApp {
             (anchor_id, project_key, selected_idx)
         };
         let saved_position = self.window_positions.get(&project_key).copied();
+        let time_seconds = ctx.input(|input| input.time);
+        self.sync_office(office_mode, time_seconds);
         let office_art = self
             .office_art
             .as_ref()
             .filter(|_| self.gif_pack == "default");
-        if office_mode && self.office_dirty {
-            if self
-                .office_project
-                .as_ref()
-                .is_some_and(|cwd| !self.sessions.iter().any(|s| &s.cwd == cwd))
-            {
-                self.office_project = None;
-            }
-            self.office
-                .update_sessions(&self.sessions, self.office_project.as_deref());
-            self.office_dirty = false;
-        }
-
-        let time_seconds = ctx.input(|input| input.time);
         let agent_frames: Vec<(usize, AnimationFrame)> = if office_art.is_some() {
             Vec::new()
         } else if session.active_agents.is_empty() {
@@ -1197,7 +1243,10 @@ impl eframe::App for CompanionApp {
             office_mode.then_some(&mut self.office_project),
         ) {
             match action {
-                CompanionMenuAction::OfficeChanged => self.office_dirty = true,
+                CompanionMenuAction::OfficeChanged => {
+                    self.office.reset_reports();
+                    self.office_dirty = true;
+                }
                 CompanionMenuAction::SelectProject(session_id) => {
                     if self.sessions.iter().any(|s| s.session_id == session_id) {
                         self.preset_target_cwd = self
@@ -3430,6 +3479,7 @@ mod tests {
             office_project: None,
             office_anchor: None,
             office_dirty: false,
+            office_reports_enabled: false,
         };
 
         tx.send(()).unwrap();
@@ -3536,5 +3586,389 @@ mod tests {
             |cwd| panic!("unexpected re-canonicalization for {cwd}"),
         );
         assert_eq!((id.as_str(), key.as_str(), rank), ("first", "/first", 0));
+    }
+
+    fn report_session(
+        session_id: &str,
+        cwd: &str,
+        pid: u32,
+        agents: &[&str],
+        ids: &[&str],
+    ) -> SessionInfo {
+        let mut s = session(session_id, "busy", agents);
+        s.cwd = cwd.to_string();
+        s.pid = Some(pid);
+        s.active_agent_details = agents
+            .iter()
+            .zip(ids.iter())
+            .map(|(agent, id)| CompanionAgentDetail {
+                session_id: (*id).to_string(),
+                agent: (*agent).to_string(),
+                model: None,
+                variant: None,
+            })
+            .collect();
+        s
+    }
+
+    fn office_test_app(
+        state_path: std::path::PathBuf,
+        rx: std::sync::mpsc::Receiver<()>,
+        sessions: Vec<SessionInfo>,
+        reports_enabled: bool,
+    ) -> super::CompanionApp {
+        super::CompanionApp {
+            state_path,
+            owner_session_id: sessions.first().map(|s| s.session_id.clone()),
+            sessions,
+            known_projects: Vec::new(),
+            gifs: super::Gifs::new(),
+            rx,
+            registered: true,
+            size: super::DEFAULT_SIZE,
+            gif_pack: "default".to_string(),
+            loop_style: "classic".to_string(),
+            speed: 1.0,
+            screen: [1440.0, 900.0],
+            position: "bottom-right".to_string(),
+            has_modern_config: true,
+            applied_config: None,
+            applied_geometry: None,
+            last_logged_selection: None,
+            window_positions: std::collections::BTreeMap::new(),
+            project_keys: std::collections::BTreeMap::new(),
+            drag_project_key: None,
+            menu_target_session_id: None,
+            preset_target_session_id: None,
+            preset_target_cwd: None,
+            menu_known_target_cwd: None,
+            attention_keys: Vec::new(),
+            preset_request_seq: 0,
+            position_write_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            pending_window_positions: std::collections::BTreeMap::new(),
+            pending_preset_request: None,
+            niri_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            office: Office::new(),
+            office_art: None,
+            office_project: None,
+            office_anchor: None,
+            office_dirty: true,
+            office_reports_enabled: reports_enabled,
+        }
+    }
+
+    fn write_test_state(path: &std::path::Path, sessions: Vec<SessionInfo>) {
+        let state = crate::state::CompanionState {
+            version: 1,
+            sessions,
+            known_projects: Vec::new(),
+            config: Some(CompanionConfigState {
+                enabled: true,
+                position: "bottom-right".to_string(),
+                size: "medium".to_string(),
+                gif_pack: "default".to_string(),
+                loop_style: "classic".to_string(),
+                speed: 1.0,
+            }),
+            window_positions: std::collections::BTreeMap::new(),
+            preset_requests: Vec::new(),
+        };
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn office_report_poll_ignores_malformed_reads_and_preserves_valid_empty_shutdown() {
+        let dir = std::env::temp_dir().join(format!(
+            "companion-report-poll-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("companion-state.json");
+        let pid = std::process::id();
+
+        let initial = vec![report_session(
+            "s1",
+            "/alpha",
+            pid,
+            &["fixer", "fixer"],
+            &["f1", "f2"],
+        )];
+        write_test_state(&state_path, initial.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = office_test_app(state_path.clone(), rx, initial, true);
+        app.sync_office(true, 0.0);
+        assert!(!app.office_dirty);
+
+        // Malformed / truncated / empty reads must keep prior sessions and never trigger exit or reports.
+        for bad in ["", r#"{"version":1,"sess"#] {
+            std::fs::write(&state_path, bad).unwrap();
+            tx.send(()).unwrap();
+            assert!(!app.poll());
+            assert_eq!(app.sessions.len(), 1);
+            assert!(!app.office_dirty);
+            app.sync_office(true, 1.0);
+            assert_eq!(app.office.report_time(6), None);
+        }
+
+        // Recovery to a valid reduced snapshot still diffs against the last valid baseline.
+        let one_left = vec![report_session("s1", "/alpha", pid, &["fixer"], &["f2"])];
+        write_test_state(&state_path, one_left);
+        tx.send(()).unwrap();
+        let _ = app.poll();
+        assert!(app.office_dirty);
+        app.sync_office(true, 2.0);
+        assert_eq!(app.office.report_time(6), Some(0.0));
+
+        // Valid empty shutdown JSON still clears sessions so the app closes normally.
+        write_test_state(&state_path, Vec::new());
+        tx.send(()).unwrap();
+        let _ = app.poll();
+        assert!(app.sessions.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn office_report_clock_advances_and_releases_from_cached_sessions_without_reobserve() {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let pid = std::process::id();
+        let four = vec![report_session(
+            "s1",
+            "/alpha",
+            pid,
+            &["v1", "v2", "v3", "v4"],
+            &["d1", "d2", "d3", "d4"],
+        )];
+        let mut app = office_test_app(std::path::PathBuf::new(), rx, four, true);
+        app.speed = 2.0;
+        app.sync_office(true, 0.0);
+
+        let v2_left_v5_joined = vec![report_session(
+            "s1",
+            "/alpha",
+            pid,
+            &["v1", "v3", "v4", "v5"],
+            &["d1", "d3", "d4", "d5"],
+        )];
+        app.sessions = v2_left_v5_joined;
+        app.office_dirty = true;
+        app.sync_office(true, 10.0);
+        assert_eq!(app.office.report_time(8), Some(0.0));
+        assert_eq!(app.office.visitors()[1].agent.as_deref(), Some("v2"));
+        assert!(!app.office.visitors()[1].is_active());
+        assert_eq!(app.office.overflow(), 1);
+
+        // At 2x speed, 1.0s wall time advances trip time by 2.0s without a new poll.
+        assert!(!app.office_dirty);
+        app.sync_office(true, 11.0);
+        assert_eq!(app.office.report_time(8), Some(2.0));
+        assert_eq!(app.office.visitors()[1].agent.as_deref(), Some("v2"));
+        assert_eq!(app.office.overflow(), 1);
+
+        // At 12.5s (elapsed 5.0s), release reseats cached sessions immediately without observing again.
+        app.sync_office(true, 12.5);
+        assert_eq!(app.office.report_time(8), None);
+        assert_eq!(app.office.visitors()[0].agent.as_deref(), Some("v1"));
+        assert_eq!(app.office.visitors()[1].agent.as_deref(), Some("v5"));
+        assert!(app.office.visitors()[1].is_active());
+        assert_eq!(app.office.visitors()[2].agent.as_deref(), Some("v3"));
+        assert_eq!(app.office.visitors()[3].agent.as_deref(), Some("v4"));
+        assert_eq!(app.office.overflow(), 0);
+
+        app.sync_office(true, 15.0);
+        assert_eq!(app.office.report_time(8), None);
+        assert_eq!(app.office.visitors()[1].agent.as_deref(), Some("v5"));
+    }
+
+    #[test]
+    fn office_report_resets_and_clears_inactive_guests_on_scope_auto_revert_and_mode_exit() {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let pid = std::process::id();
+        let both = vec![
+            report_session("a", "/alpha", pid, &["v1"], &["d1"]),
+            report_session("b", "/beta", pid, &["v2", "fixer"], &["d2", "f1"]),
+        ];
+        let mut app = office_test_app(std::path::PathBuf::new(), rx, both, true);
+        app.sync_office(true, 0.0);
+
+        // Scope change clears active trip and inactive reserved visitor identity.
+        app.sessions = vec![
+            report_session("a", "/alpha", pid, &[], &[]),
+            report_session("b", "/beta", pid, &["v2", "fixer"], &["d2", "f1"]),
+        ];
+        app.office_dirty = true;
+        app.sync_office(true, 1.0);
+        assert_eq!(app.office.report_time(7), Some(0.0));
+        assert_eq!(app.office.visitors()[0].agent.as_deref(), Some("v1"));
+        assert!(!app.office.visitors()[0].is_active());
+
+        app.office_project = Some("/beta".to_string());
+        app.office.reset_reports();
+        app.office_dirty = true;
+        app.sync_office(true, 2.0);
+        assert_eq!(app.office.report_time(7), None);
+        assert_eq!(app.office.visitors()[0].agent, None);
+        assert_eq!(app.office.visitors()[1].agent.as_deref(), Some("v2"));
+        assert!(app.office.visitors()[1].is_active());
+
+        // Auto-revert when selected project disappears resets trips, clears reserved guest, rebuilds baseline.
+        app.sessions = vec![
+            report_session("a", "/alpha", pid, &[], &[]),
+            report_session("b", "/beta", pid, &["fixer"], &["f1"]),
+        ];
+        app.office_dirty = true;
+        app.sync_office(true, 3.0);
+        assert_eq!(app.office.report_time(8), Some(0.0));
+        assert!(!app.office.visitors()[1].is_active());
+
+        app.sessions = vec![report_session("a", "/alpha", pid, &["oracle"], &["o1"])];
+        app.office_dirty = true;
+        app.sync_office(true, 4.0);
+        assert_eq!(app.office_project, None);
+        assert_eq!(app.office.report_time(8), None);
+        assert_eq!(app.office.report_time(6), None);
+        assert_eq!(app.office.visitors()[1].agent, None);
+
+        // Leaving and re-entering office mode resets trips and ignores departures while hidden.
+        app.sessions = vec![report_session("a", "/alpha", pid, &[], &[])];
+        app.office_dirty = true;
+        app.sync_office(true, 5.0);
+        assert_eq!(app.office.report_time(3), Some(0.0));
+
+        app.sync_office(false, 6.0);
+        assert_eq!(app.office.report_time(3), None);
+        assert!(app.office_dirty);
+
+        app.sessions = vec![report_session("a", "/alpha", pid, &["fixer"], &["f2"])];
+        app.sync_office(true, 7.0);
+        assert_eq!(app.office.report_time(3), None);
+        assert_eq!(app.office.report_time(6), None);
+        assert!(app.office.residents()[6].is_active());
+    }
+
+    #[test]
+    fn office_report_disabled_skips_observe_and_clears_reservations() {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let pid = std::process::id();
+        let initial = vec![report_session(
+            "s1",
+            "/alpha",
+            pid,
+            &["v1", "fixer"],
+            &["d1", "f1"],
+        )];
+        let mut app = office_test_app(std::path::PathBuf::new(), rx, initial, true);
+        app.sync_office(true, 0.0);
+
+        app.sessions = vec![report_session("s1", "/alpha", pid, &["fixer"], &["f1"])];
+        app.office_dirty = true;
+        app.sync_office(true, 1.0);
+        assert_eq!(app.office.report_time(7), Some(0.0));
+        assert_eq!(app.office.visitors()[0].agent.as_deref(), Some("v1"));
+        assert!(!app.office.visitors()[0].is_active());
+
+        // Disabling reporting clears active trip and inactive visitor reservation even without office_dirty.
+        app.office_reports_enabled = false;
+        app.sync_office(true, 2.0);
+        assert_eq!(app.office.report_time(7), None);
+        assert_eq!(app.office.visitors()[0].agent, None);
+
+        // Further departures while disabled reseat live state without triggering reports.
+        app.sessions = vec![report_session("s1", "/alpha", pid, &[], &[])];
+        app.office_dirty = true;
+        app.sync_office(true, 3.0);
+        assert_eq!(app.office.report_time(6), None);
+        assert!(!app.office.residents()[6].is_active());
+    }
+
+    #[test]
+    fn office_report_full_room_in_flight_overflow_and_queued_visitor_publisher_exit() {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let pid = std::process::id();
+        let four = vec![report_session(
+            "s1",
+            "/alpha",
+            pid,
+            &["v1", "v2", "v3", "v4"],
+            &["d1", "d2", "d3", "d4"],
+        )];
+        let mut app = office_test_app(std::path::PathBuf::new(), rx, four, true);
+        app.sync_office(true, 0.0);
+
+        // Full room: v2 leaves seat 8 in-flight while v5 and then v6 arrive -> overflow grows 1 -> 2.
+        app.sessions = vec![report_session(
+            "s1",
+            "/alpha",
+            pid,
+            &["v1", "v3", "v4", "v5"],
+            &["d1", "d3", "d4", "d5"],
+        )];
+        app.office_dirty = true;
+        app.sync_office(true, 1.0);
+        assert_eq!(app.office.report_time(8), Some(0.0));
+        assert_eq!(app.office.overflow(), 1);
+
+        app.sessions = vec![report_session(
+            "s1",
+            "/alpha",
+            pid,
+            &["v1", "v3", "v4", "v5", "v6"],
+            &["d1", "d3", "d4", "d5", "d6"],
+        )];
+        app.office_dirty = true;
+        app.sync_office(true, 3.0);
+        assert_eq!(app.office.report_time(8), Some(2.0));
+        assert_eq!(app.office.visitors()[1].agent.as_deref(), Some("v2"));
+        assert!(!app.office.visitors()[1].is_active());
+        assert_eq!(app.office.overflow(), 2);
+
+        app.sync_office(true, 6.0);
+        assert_eq!(app.office.report_time(8), None);
+        assert_eq!(app.office.visitors()[1].agent.as_deref(), Some("v5"));
+        assert!(app.office.visitors()[1].is_active());
+        assert_eq!(app.office.overflow(), 1);
+
+        // Queued visitor publisher exit: s1 owns in-flight seat 7; s2 owns queued seat 8.
+        let (_tx2, rx2) = std::sync::mpsc::channel();
+        let two_pubs = vec![
+            report_session("s1", "/alpha", pid, &["v1"], &["d1"]),
+            report_session("s2", "/beta", pid, &["v2"], &["d2"]),
+        ];
+        let mut app2 = office_test_app(std::path::PathBuf::new(), rx2, two_pubs, true);
+        app2.sync_office(true, 0.0);
+
+        app2.sessions = vec![
+            report_session("s1", "/alpha", pid, &[], &[]),
+            report_session("s2", "/beta", pid, &[], &[]),
+        ];
+        app2.office_dirty = true;
+        app2.sync_office(true, 1.0);
+        assert_eq!(app2.office.report_time(7), Some(0.0));
+        assert_eq!(app2.office.report_time(8), None);
+        assert_eq!(app2.office.visitors()[1].agent.as_deref(), Some("v2"));
+        assert!(!app2.office.visitors()[1].is_active());
+
+        // s2 exits while seat 8 is queued; s3 joins with v3 and takes seat 8 immediately.
+        app2.sessions = vec![
+            report_session("s1", "/alpha", pid, &[], &[]),
+            report_session("s3", "/gamma", pid, &["v3"], &["d3"]),
+        ];
+        app2.office_dirty = true;
+        app2.sync_office(true, 2.0);
+        assert_eq!(app2.office.report_time(7), Some(1.0));
+        assert_eq!(app2.office.visitors()[1].agent.as_deref(), Some("v3"));
+        assert!(app2.office.visitors()[1].is_active());
+        assert_eq!(app2.office.overflow(), 0);
+
+        // Seat 7 finishes without starting a phantom trip for seat 8.
+        app2.sync_office(true, 6.0);
+        assert_eq!(app2.office.report_time(7), None);
+        assert_eq!(app2.office.report_time(8), None);
+        assert_eq!(app2.office.visitors()[0].agent, None);
+        assert_eq!(app2.office.visitors()[1].agent.as_deref(), Some("v3"));
     }
 }
