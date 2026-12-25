@@ -9,14 +9,13 @@ use eframe::egui;
 
 use crate::gifs::{AnimationFrame, Gifs};
 use crate::niri;
-use crate::screen::primary_size;
 use crate::state::{
     read_state, start_watcher, write_preset_request, write_project_window_position,
     CompanionAgentDetail, CompanionConfigState, CompanionKnownProject, CompanionPresetRequest,
     CompanionPresetState, SessionInfo, WindowPositionState,
 };
 
-const DEFAULT_SIZE: f32 = 120.0;
+pub(crate) const DEFAULT_SIZE: f32 = 120.0;
 const GAP: f32 = 10.0;
 
 const SIZE_PRESETS: &[(&str, f32)] = &[("S", 80.0), ("M", 120.0), ("L", 160.0), ("XL", 200.0)];
@@ -162,6 +161,32 @@ fn apply_config(
 
 fn window_size(cell: f32, cols: usize, rows: usize) -> [f32; 2] {
     [cell * cols as f32, cell * rows as f32]
+}
+
+pub(crate) fn office_window_size(cell: f32) -> [f32; 2] {
+    [cell * 3.0, cell * 12.0 / 5.0]
+}
+
+fn session_layout(office_mode: bool, cell: f32, agent_count: usize) -> ([f32; 2], usize, usize) {
+    if office_mode {
+        // Fixed 5:4 canvas. Zero columns/rows keep the geometry key distinct
+        // from any variable grid layout using the same size preset.
+        (office_window_size(cell), 0, 0)
+    } else {
+        let (cols, rows) = grid_dims(agent_count.max(1));
+        (window_size(cell, cols, rows), cols, rows)
+    }
+}
+
+fn surface_rect(win_w: f32, win_h: f32) -> egui::Rect {
+    egui::Rect::from_min_max(
+        egui::pos2(SURFACE_INSET, SURFACE_INSET),
+        egui::pos2(win_w - SURFACE_INSET, win_h - SURFACE_INSET),
+    )
+}
+
+fn waiting_outline_rect(win_w: f32, win_h: f32) -> egui::Rect {
+    surface_rect(win_w, win_h).shrink(1.0)
 }
 
 fn handle_drag_start(
@@ -607,10 +632,13 @@ pub struct CompanionApp {
     pending_window_positions: std::collections::BTreeMap<String, (WindowPositionState, u64)>,
     pending_preset_request: Option<PendingPresetRequest>,
     niri_generation: Arc<AtomicU64>,
+    office: office::Office,
+    office_art: Option<office::art::Art>,
+    office_session_id: Option<String>,
 }
 
 impl CompanionApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let state_path = crate::state::state_file_path();
         let owner_session_id = std::env::var("OH_MY_OPENCODE_SLIM_COMPANION_SESSION_ID")
             .ok()
@@ -647,6 +675,8 @@ impl CompanionApp {
 
         let rx = start_watcher(state_path.clone());
 
+        let office_art = office::art::Art::load(&cc.egui_ctx);
+
         Self {
             state_path,
             owner_session_id,
@@ -659,7 +689,8 @@ impl CompanionApp {
             gif_pack,
             loop_style,
             speed,
-            screen: primary_size(),
+            // The first update reads the viewport monitor before positioning, without waiting on Finder.
+            screen: [1440.0, 900.0],
             position,
             has_modern_config,
             applied_config,
@@ -678,6 +709,9 @@ impl CompanionApp {
             pending_window_positions: std::collections::BTreeMap::new(),
             pending_preset_request: None,
             niri_generation: Arc::new(AtomicU64::new(0)),
+            office: office::Office::new(),
+            office_art,
+            office_session_id: None,
         }
     }
 
@@ -685,6 +719,7 @@ impl CompanionApp {
         if self.rx.try_recv().is_ok() {
             while self.rx.try_recv().is_ok() {}
             let state = read_state(&self.state_path);
+            self.office_session_id = None;
             let clear_pending = self
                 .pending_preset_request
                 .as_ref()
@@ -888,8 +923,21 @@ impl eframe::App for CompanionApp {
         }
         let project_key = self.project_key_for(&session.cwd);
         let saved_position = self.window_positions.get(&project_key).copied();
+        let office_art = self
+            .office_art
+            .as_ref()
+            .filter(|_| self.gif_pack == "default");
+        if office_art.is_some()
+            && self.office_session_id.as_deref() != Some(session.session_id.as_str())
+        {
+            self.office.update(&session);
+            self.office_session_id = Some(session.session_id.clone());
+        }
+
         let time_seconds = ctx.input(|input| input.time);
-        let agent_frames: Vec<(usize, AnimationFrame)> = if session.active_agents.is_empty() {
+        let agent_frames: Vec<(usize, AnimationFrame)> = if office_art.is_some() {
+            Vec::new()
+        } else if session.active_agents.is_empty() {
             self.gifs
                 .frame(
                     ctx,
@@ -921,9 +969,8 @@ impl eframe::App for CompanionApp {
                 })
                 .collect()
         };
-        let n = agent_frames.len().max(1);
-        let (cols, rows) = grid_dims(n);
-        let [win_w, win_h] = window_size(self.size, cols, rows);
+        let ([win_w, win_h], cols, rows) =
+            session_layout(office_art.is_some(), self.size, agent_frames.len());
         let geometry = WindowGeometryKey {
             session_id: session.session_id.clone(),
             project_key: project_key.clone(),
@@ -1025,7 +1072,22 @@ impl eframe::App for CompanionApp {
             )
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-                render_session(ui, ctx, &session, &agent_frames, self.size, win_w, win_h);
+                if let Some(art) = office_art {
+                    office_view::render_office_session(
+                        ui,
+                        ctx,
+                        &session,
+                        &self.office,
+                        art,
+                        self.size,
+                        self.speed,
+                        time_seconds,
+                        win_w,
+                        win_h,
+                    );
+                } else {
+                    render_session(ui, ctx, &session, &agent_frames, self.size, win_w, win_h);
+                }
             });
 
         if let Some(action) = render_companion_menu(
@@ -1138,10 +1200,7 @@ fn render_session(
     let (cols, rows) = grid_dims(n);
     let rects = cell_rects(n, cols, rows, current_size);
 
-    let surface = egui::Rect::from_min_max(
-        egui::pos2(SURFACE_INSET, SURFACE_INSET),
-        egui::pos2(win_w - SURFACE_INSET, win_h - SURFACE_INSET),
-    );
+    let surface = surface_rect(win_w, win_h);
     ui.painter().rect_filled(surface, 0.0, egui::Color32::BLACK);
 
     for (i, (source_index, frame)) in agent_frames.iter().enumerate() {
@@ -1164,29 +1223,70 @@ fn render_session(
         }
     }
 
+    paint_title_strip(ui, ctx, win_w, win_h, current_size, &project, 0);
+
+    if let Some(stroke) = attention_stroke(&session.status) {
+        paint_outline(ui.painter(), waiting_outline_rect(win_w, win_h), stroke);
+    }
+}
+
+fn paint_title_strip(
+    ui: &egui::Ui,
+    ctx: &egui::Context,
+    win_w: f32,
+    win_h: f32,
+    current_size: f32,
+    project: &str,
+    overflow: usize,
+) {
     let label_h = (current_size * 0.15).clamp(13.0, 30.0);
     let font_size = (current_size * 0.09).clamp(9.0, 13.0);
     let strip = egui::Rect::from_min_size(
         egui::pos2(SURFACE_INSET, win_h - label_h - SURFACE_INSET),
         egui::vec2(win_w - SURFACE_INSET * 2.0, label_h),
     );
-    ui.painter()
-        .rect_filled(strip, 0.0, egui::Color32::from_black_alpha(185));
+    let painter = ui.painter();
+    painter.rect_filled(strip, 0.0, egui::Color32::from_black_alpha(185));
 
     let fid = egui::FontId::proportional(font_size);
-    let max_text_w = win_w - 10.0;
-    let label = fit_text(ctx, &project, &fid, max_text_w);
-    ui.painter().text(
-        strip.center(),
-        egui::Align2::CENTER_CENTER,
+    if overflow == 0 {
+        let label = fit_text(ctx, project, &fid, win_w - 10.0);
+        painter.text(
+            strip.center(),
+            egui::Align2::CENTER_CENTER,
+            &label,
+            fid,
+            egui::Color32::WHITE,
+        );
+        return;
+    }
+
+    // Keep the overflow count right-aligned so fit_text can only shorten the project name.
+    let badge = format!("+{overflow}");
+    let badge_width = ctx.fonts(|fonts| {
+        fonts
+            .layout_no_wrap(badge.clone(), fid.clone(), egui::Color32::WHITE)
+            .rect
+            .width()
+    });
+    let pad = 6.0;
+    let project_width = (strip.width() - badge_width - pad * 3.0).max(0.0);
+    let label = fit_text(ctx, project, &fid, project_width);
+    let y = strip.center().y;
+    painter.text(
+        egui::pos2(strip.left() + pad, y),
+        egui::Align2::LEFT_CENTER,
         &label,
-        fid,
+        fid.clone(),
         egui::Color32::WHITE,
     );
-
-    if let Some(stroke) = attention_stroke(&session.status) {
-        paint_outline(ui.painter(), surface.shrink(1.0), stroke);
-    }
+    painter.text(
+        egui::pos2(strip.right() - pad, y),
+        egui::Align2::RIGHT_CENTER,
+        &badge,
+        fid,
+        egui::Color32::from_rgb(245, 190, 75),
+    );
 }
 
 fn open_project_directory(path: &str) -> Result<(), String> {
@@ -1952,20 +2052,23 @@ fn is_pid_alive(_pid: u32) -> bool {
 }
 
 mod office;
+mod office_view;
 
 #[cfg(test)]
 mod popup_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::office::Office;
+    use super::office_view::seat_hover_text;
     use super::{
         agent_detail_tooltip, apply_config, attention_key, attention_stroke,
         attention_type_for_status, choose_session, config_key, grid_dims, handle_drag_start,
         pending_preset_request_should_clear, place_window, preset_request_completed,
         preset_target_session_index, project_session_indices, restore_window_position,
-        selected_session_index, session_activity_rank, should_apply_geometry, size_from_config,
-        visible_on_monitor, window_size, ConfigKey, PendingPresetRequest, PresetScope, SessionInfo,
-        WindowGeometryKey, GAP,
+        selected_session_index, session_activity_rank, session_layout, should_apply_geometry,
+        size_from_config, visible_on_monitor, waiting_outline_rect, window_size, ConfigKey,
+        PendingPresetRequest, PresetScope, SessionInfo, WindowGeometryKey, GAP,
     };
     use crate::state::{CompanionAgentDetail, CompanionConfigState, CompanionPresetState};
 
@@ -1983,6 +2086,29 @@ mod tests {
             preset: None,
         }
     }
+
+    fn agent_detail(session_id: &str, agent: &str, model: &str) -> CompanionAgentDetail {
+        CompanionAgentDetail {
+            session_id: session_id.to_string(),
+            agent: agent.to_string(),
+            model: Some(model.to_string()),
+            variant: None,
+        }
+    }
+
+    const FULL_HOUSE_AGENTS: &[&str] = &[
+        "orchestrator",
+        "observer",
+        "council",
+        "oracle",
+        "designer",
+        "explorer",
+        "fixer",
+        "visitor-1",
+        "visitor-2",
+        "visitor-3",
+        "visitor-4",
+    ];
 
     fn preset_state(
         effective: Option<&str>,
@@ -2740,5 +2866,237 @@ mod tests {
         assert!(attention_stroke("failed").is_none());
         assert!(attention_stroke("busy").is_none());
         assert!(attention_stroke("idle").is_none());
+    }
+
+    fn occupied_seats(office: &Office) -> usize {
+        office
+            .residents()
+            .iter()
+            .chain(office.visitors().iter())
+            .filter(|seat| seat.is_active())
+            .count()
+    }
+
+    #[test]
+    fn office_layout_matches_size_presets_for_empty_and_full_sessions() {
+        let empty_session = session("empty", "idle", &[]);
+        let full_session = session("full", "busy", FULL_HOUSE_AGENTS);
+        let mut empty_office = Office::new();
+        empty_office.update(&empty_session);
+        let mut full_office = Office::new();
+        full_office.update(&full_session);
+        assert_eq!(occupied_seats(&empty_office), 0);
+        assert_eq!(occupied_seats(&full_office), 11);
+
+        let presets = [
+            (80.0, [240.0, 192.0]),
+            (120.0, [360.0, 288.0]),
+            (160.0, [480.0, 384.0]),
+            (200.0, [600.0, 480.0]),
+        ];
+        for (cell, expected) in presets {
+            let empty_layout = session_layout(true, cell, empty_session.active_agents.len());
+            let full_layout = session_layout(true, cell, full_session.active_agents.len());
+            assert_eq!(empty_layout, (expected, 0, 0));
+            assert_eq!(empty_layout, full_layout);
+        }
+        // The grid fallback still sizes by active tile count.
+        assert_eq!(session_layout(false, 120.0, 4), ([240.0, 240.0], 2, 2));
+    }
+
+    #[test]
+    fn office_waiting_attention_stays_visible_for_any_occupancy() {
+        let waiting_empty = session("waiting", "waiting-input", &[]);
+        let waiting_full = session("waiting", "waiting-input", FULL_HOUSE_AGENTS);
+        let empty_layout = session_layout(true, 120.0, waiting_empty.active_agents.len());
+        let full_layout = session_layout(true, 120.0, waiting_full.active_agents.len());
+
+        assert_eq!(
+            waiting_outline_rect(empty_layout.0[0], empty_layout.0[1]),
+            waiting_outline_rect(full_layout.0[0], full_layout.0[1])
+        );
+        for layout in [empty_layout, full_layout] {
+            let window = egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(layout.0[0], layout.0[1]),
+            );
+            let outline = waiting_outline_rect(layout.0[0], layout.0[1]);
+            assert!(outline.width() > 0.0 && outline.height() > 0.0);
+            assert!(window.contains_rect(outline));
+        }
+        let stroke =
+            attention_stroke(&waiting_full.status).expect("waiting input keeps its outline");
+        assert_eq!(stroke.width, 2.0);
+        assert_eq!(stroke.color, egui::Color32::from_rgb(245, 190, 75));
+    }
+
+    #[test]
+    fn office_hover_shows_all_concurrent_details_or_known_agent_name() {
+        let mut session = session(
+            "s1",
+            "busy",
+            &["council", "councillor-alpha", "fixer", "guest"],
+        );
+        let mut second = agent_detail("c2", "councillor-alpha", "model-c2");
+        second.variant = Some("high".to_string());
+        session.active_agent_details = vec![
+            agent_detail("c1", "council", "model-c1"),
+            second,
+            agent_detail("wrong-fixer", "other", "wrong"),
+            agent_detail("wrong-guest", "other", "wrong"),
+        ];
+        let mut office = Office::new();
+        office.update(&session);
+
+        let council = &office.residents()[2];
+        assert_eq!(council.agent.as_deref(), Some("council"));
+        assert_eq!(
+            seat_hover_text(council, &session).as_deref(),
+            Some("council\nModel: model-c1\n\ncouncillor-alpha\nModel: model-c2\nVariant: high")
+        );
+        assert_eq!(
+            seat_hover_text(&office.residents()[6], &session).as_deref(),
+            Some("fixer")
+        );
+        let guest = &office.visitors()[0];
+        assert_eq!(guest.agent.as_deref(), Some("guest"));
+        assert_eq!(seat_hover_text(guest, &session).as_deref(), Some("guest"));
+        assert_eq!(seat_hover_text(&office.visitors()[1], &session), None);
+    }
+
+    #[test]
+    fn reordered_office_visitors_keep_hover_details_with_their_seat() {
+        let first = {
+            let mut s = session("s1", "busy", &["acp-a", "acp-b", "acp-c"]);
+            s.active_agent_details = vec![
+                agent_detail("child-a", "acp-a", "model-child-a"),
+                agent_detail("child-b", "acp-b", "model-child-b"),
+                agent_detail("child-c", "acp-c", "model-child-c"),
+            ];
+            s
+        };
+        let second = {
+            let mut s = session("s1", "busy", &["acp-c", "acp-a", "acp-b"]);
+            s.active_agent_details = vec![
+                agent_detail("child-c", "acp-c", "model-child-c"),
+                agent_detail("child-a", "acp-a", "model-child-a"),
+                agent_detail("child-b", "acp-b", "model-child-b"),
+            ];
+            s
+        };
+        let mut office = Office::new();
+        office.update(&first);
+        office.update(&second);
+
+        let expected = [
+            ("acp-a", "model-child-a"),
+            ("acp-b", "model-child-b"),
+            ("acp-c", "model-child-c"),
+        ];
+        for (seat, (agent, model)) in office.visitors()[..3].iter().zip(expected) {
+            assert_eq!(seat.agent.as_deref(), Some(agent));
+            let tooltip = seat_hover_text(seat, &second).expect("hover text for seated visitor");
+            assert!(tooltip.contains(model), "seat {agent} got {tooltip:?}");
+        }
+        assert_eq!(seat_hover_text(&office.visitors()[3], &second), None);
+    }
+
+    fn collect_shape(
+        shape: &egui::epaint::Shape,
+        meshes: &mut Vec<egui::TextureId>,
+        texts: &mut Vec<String>,
+    ) {
+        match shape {
+            egui::epaint::Shape::Mesh(mesh) => meshes.push(mesh.texture_id),
+            egui::epaint::Shape::Text(text) => texts.push(text.galley.text().to_string()),
+            egui::epaint::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_shape(shape, meshes, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_office_frame(
+        ctx: &egui::Context,
+        session: &SessionInfo,
+        office: &Office,
+        art: &super::office::art::Art,
+    ) -> (Vec<egui::TextureId>, Vec<String>) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(360.0, 288.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                super::office_view::render_office_session(
+                    ui, ctx, session, office, art, 120.0, 1.0, 0.3, 360.0, 288.0,
+                );
+            });
+        });
+        let mut meshes = Vec::new();
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape(&clipped.shape, &mut meshes, &mut texts);
+        }
+        (meshes, texts)
+    }
+
+    #[test]
+    fn office_renderer_emits_real_art_meshes_and_overflow_badge() {
+        use super::office::art::{Art, DRAW_ORDER};
+        use super::office::{RESIDENT_COUNT, SEAT_COUNT};
+
+        let ctx = egui::Context::default();
+        let art = Art::load(&ctx).expect("load embedded office art");
+        let expected_textures = |office: &Office| {
+            let mut textures = vec![art.base_texture_id()];
+            for &seat_index in &DRAW_ORDER {
+                let seat = &office.seats()[seat_index];
+                if seat.agent.is_some() {
+                    textures.push(art.sheets()[seat_index].frame(0.0, 1.0, false).texture_id);
+                }
+            }
+            textures
+        };
+
+        let sessions = [
+            session("empty", "waiting-input", &[]),
+            session("full", "busy", FULL_HOUSE_AGENTS),
+            session("overflow", "idle", &["v1", "v2", "v3", "v4", "v5"]),
+        ];
+        for s in sessions {
+            let mut office = Office::new();
+            office.update(&s);
+            let (meshes, texts) = render_office_frame(&ctx, &s, &office, &art);
+            assert_eq!(
+                meshes,
+                expected_textures(&office),
+                "session {}",
+                s.session_id
+            );
+            let distinct: std::collections::HashSet<_> = meshes.iter().collect();
+            assert_eq!(distinct.len(), meshes.len(), "session {}", s.session_id);
+            match s.session_id.as_str() {
+                "empty" => {
+                    assert_eq!(meshes.len(), 1 + RESIDENT_COUNT);
+                    assert!(!texts.iter().any(|text| text.starts_with('+')));
+                }
+                "full" => {
+                    assert_eq!(meshes.len(), 1 + SEAT_COUNT);
+                    assert!(!texts.iter().any(|text| text.starts_with('+')));
+                }
+                "overflow" => {
+                    assert_eq!(meshes.len(), 1 + SEAT_COUNT);
+                    assert_eq!(office.overflow(), 1);
+                    assert!(texts.iter().any(|text| text == "+1"), "texts: {texts:?}");
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 }

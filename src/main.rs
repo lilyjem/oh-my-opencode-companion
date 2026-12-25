@@ -48,7 +48,7 @@ fn main() -> eframe::Result {
             .with_transparent(true)
             .with_always_on_top()
             .with_active(false)
-            .with_inner_size([120.0, 120.0]),
+            .with_inner_size(app::office_window_size(app::DEFAULT_SIZE)),
         event_loop_builder: Some(Box::new(|builder| {
             #[cfg(target_os = "macos")]
             {

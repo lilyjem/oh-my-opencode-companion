@@ -2,10 +2,10 @@ use egui::{pos2, vec2, ColorImage, Context, Rect, TextureHandle, TextureId, Text
 
 use crate::gifs::AnimationFrame;
 
-pub(in crate::app) const SEAT_COUNT: usize = super::RESIDENT_COUNT + super::VISITOR_COUNT;
+use super::SEAT_COUNT;
 pub(in crate::app) const DRAW_ORDER: [usize; SEAT_COUNT] = [3, 0, 2, 6, 1, 5, 4, 9, 7, 10, 8];
 
-const BASE_SIZE: [u32; 2] = [900, 720];
+pub(in crate::app) const BASE_SIZE: [u32; 2] = [900, 720];
 const SHEET_COLS: usize = 5;
 const SHEET_ROWS: usize = 2;
 const WORK_FRAME_MS: f64 = 150.0;
@@ -72,10 +72,10 @@ const SEATS: [SeatSpec<'static>; SEAT_COUNT] = [
 ];
 
 // Kept pub(in crate::app) temporarily until src/app.rs drops synthetic_office_art.
-pub(in crate::app) struct SeatSpec<'a> {
-    pub(in crate::app) name: &'static str,
-    pub(in crate::app) draw_rect: [u32; 4],
-    pub(in crate::app) bytes: &'a [u8],
+struct SeatSpec<'a> {
+    name: &'static str,
+    draw_rect: [u32; 4],
+    bytes: &'a [u8],
 }
 
 pub(in crate::app) struct SeatArt {
@@ -111,7 +111,7 @@ impl Art {
         Self::load_from(ctx, BASE_BYTES, &SEATS)
     }
 
-    pub(in crate::app) fn load_from(
+    fn load_from(
         ctx: &Context,
         base_bytes: &[u8],
         seats: &[SeatSpec<'_>; SEAT_COUNT],
@@ -162,7 +162,8 @@ impl Art {
                 texture: ctx.load_texture(
                     format!("office-sheet-{name}"),
                     image,
-                    TextureOptions::LINEAR,
+                    // Interpolating the binary cutout masks creates bright fringes on macOS.
+                    TextureOptions::NEAREST,
                 ),
                 draw_rect,
             })

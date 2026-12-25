@@ -10,6 +10,18 @@ The executable remains **`oh-my-opencode-slim-companion`**. Releases are public
 at [alvinunreal/oh-my-opencode-companion/releases](https://github.com/alvinunreal/oh-my-opencode-companion/releases).
 Normal users should let the plugin install and launch the companion.
 
+## Studio Row (this fork)
+
+The native window shows one office for the selected project. Seven residents
+stay at their desks and switch between working and resting. Other agents,
+including ACP agents, take up to four guest desks. A count shows additional
+guests. Hover over a character for the agent and available model details.
+Changing the active roster does not resize the office. Right-click for
+project and preset controls as before.
+
+Build this fork to see the office; installing an upstream release does not
+include these changes. Blender is not needed to build or run the companion.
+
 ## Build and test
 
 Install stable Rust and a native desktop toolchain. On Debian/Ubuntu:
@@ -24,8 +36,9 @@ cargo test --locked
 
 macOS requires the Xcode command-line tools; Windows requires the MSVC toolchain
 and Windows SDK. The output is `target/release/oh-my-opencode-slim-companion`
-(`.exe` on Windows). Animations are embedded at compile time; see
-[`VIDEOS/README.md`](VIDEOS/README.md) to regenerate sprite sheets.
+(`.exe` on Windows). The office artwork in `animations/office/` is embedded at
+compile time. [`VIDEOS/README.md`](VIDEOS/README.md) covers only the legacy
+JPEG sheets.
 
 Release helper tests require Node.js 22, with no npm install or dependencies:
 

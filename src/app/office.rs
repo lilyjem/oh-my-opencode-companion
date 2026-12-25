@@ -6,7 +6,7 @@ pub(super) mod art;
 
 pub(super) const RESIDENT_COUNT: usize = 7;
 pub(super) const VISITOR_COUNT: usize = 4;
-const SEAT_COUNT: usize = RESIDENT_COUNT + VISITOR_COUNT;
+pub(super) const SEAT_COUNT: usize = RESIDENT_COUNT + VISITOR_COUNT;
 
 pub(super) const RESIDENT_AGENTS: [&str; RESIDENT_COUNT] = [
     "orchestrator",
@@ -28,7 +28,6 @@ enum VisitorKey {
 pub(super) struct Seat {
     pub(super) agent: Option<String>,
     pub(super) source_indices: Vec<usize>,
-    pub(super) is_resident: bool,
     visitor_key: Option<VisitorKey>,
 }
 
@@ -37,7 +36,6 @@ impl Seat {
         Self {
             agent: Some(name.to_string()),
             source_indices: Vec::new(),
-            is_resident: true,
             visitor_key: None,
         }
     }
@@ -46,7 +44,6 @@ impl Seat {
         Self {
             agent: None,
             source_indices: Vec::new(),
-            is_resident: false,
             visitor_key: None,
         }
     }
@@ -220,10 +217,16 @@ impl Office {
         self.overflow = 0;
     }
 
+    pub(super) fn seats(&self) -> &[Seat; SEAT_COUNT] {
+        &self.seats
+    }
+
+    #[cfg(test)]
     pub(super) fn residents(&self) -> &[Seat] {
         &self.seats[..RESIDENT_COUNT]
     }
 
+    #[cfg(test)]
     pub(super) fn visitors(&self) -> &[Seat] {
         &self.seats[RESIDENT_COUNT..]
     }
@@ -281,14 +284,12 @@ mod tests {
         assert_eq!(office.overflow(), 0);
 
         for (seat, expected) in office.residents().iter().zip(RESIDENT_AGENTS) {
-            assert!(seat.is_resident);
             assert_eq!(seat.agent.as_deref(), Some(expected));
             assert!(!seat.is_active());
             assert_eq!(seat.source_indices, Vec::<usize>::new());
         }
 
         for seat in office.visitors() {
-            assert!(!seat.is_resident);
             assert_eq!(seat.agent, None);
             assert!(!seat.is_active());
             assert_eq!(seat.source_indices, Vec::<usize>::new());
