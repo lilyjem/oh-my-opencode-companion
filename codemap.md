@@ -2,34 +2,37 @@
 
 ## Responsibility
 
-Standalone Rust desktop companion application showing active agent GIFs per session. The crate lives at the repository root, extracted with history from the plugin's former `companion/` directory. Runs as an accessory macOS app (invisible Dock), displays floating animated windows over projects, and visualizes agent activity through embedded sprite sheets.
+Standalone Rust desktop companion showing live sessions as a shared animated office. The crate lives at the repository root, extracted with history from the plugin's former `companion/` directory. Runs as an accessory macOS app (invisible Dock) and visualizes agent activity through embedded sprite sheets.
 
 ## Design
 
 The companion communicates with OpenCode host runtime via file-based state sharing (JSON files) and displays animated overlays for active agents:
 
-- Displays animated GIFs for `idle`, `question`, `unknown`, and agent-specific animations (`council`, `designer`, `explorer`, `fixer`, `observer`, `oracle`, `orchestrator`).
+- `src/app/office.rs` assigns seven permanent desks and four visitor desks across all publishers or one exact cwd. Council aliases share a resident seat. Visitors are keyed by publishing session, cwd, PID, agent and detail session ID, falling back to occurrence within that publisher. `intro` and `input` are not visitors. `src/app/office_scope.rs` filters the office independently of the preset target; the filter is not persisted.
+- `src/app/office/reports.rs` compares active task IDs before reseating, falling back to counts when details are incomplete. It queues departures by desk, ignoring inactive reserved guests. `CompanionApp::sync_office` advances trips every frame and reseats guests from cached sessions on return. Invalid reads do not count as departures. Switching scope starts a new baseline.
 - Agent tiles can expose live session model/variant metadata on hover; waiting-input uses an attention outline without changing the animation contract. Error attention is intentionally deferred until canonical terminal evidence is available.
 - Each waiting-input request carries a monotonic attention generation; native informational attention deduplicates by session/generation so back-to-back questions cannot collapse into one notification. The plugin restores that generation/request fence across manager replacement; ordinary states reset the native request.
 - Animated windows can be resized (S/M/L/XL presets), repositioned via drag-and-drop, and anchored to screen edges. Window-position persistence is dispatched off the egui thread with latest-write-wins generation fencing so shared-state lock contention cannot freeze animation or dragging.
 - Right-click opens an independent native eframe viewport (rather than a tiny `egui::Area` inside the GIF window), using a compact scrollable body and header-only `StartDrag` handle with upper-right close control. The child is pre-rendered hidden and revealed using `ViewportCommand::Visible(true)`/Focus to avoid changing egui 0.29's recreation-prone `active` builder field. Windows opening freezes a physical desktop anchor and enumerates usable monitor areas once through `screen.rs`; the hidden child applies geometry using its own effective pixels-per-point and waits for the native rectangles and drawing area to settle before revealing. This avoids egui-winit 0.29's primary-monitor scaling of builder positions. Size is capped to the work area without a conflicting minimum-size constraint, and placement commands stop after reveal so manual dragging remains independent. The popup has searchable Active / All open / Known project views, full paths and a direct Project/Global preset selector with Inherit. The visible animation session remains independent of the editing target; preset navigation cannot move the root overlay. Known projects are a bounded history from real OpenCode instances, not a filesystem scan. The Rust UI sends typed scoped requests; only TypeScript validates and persists preset changes, including requests routed to remembered but inactive project directories. Pending request IDs fence acknowledgement/completion and rejection when the target manager exits.
 - Project actions stay native and host-independent: open the published session cwd in the platform file manager or copy it through egui clipboard output. The opener is reaped off the UI thread; status is session-scoped, async completion never closes a later menu, and failures reuse the compact Open button instead of increasing menu height.
 - Session state tracks window positions, sizes, and config per project directory using a hidden state file. Windows restoration checks saved rectangles against enumerated monitors (including negative origins) using egui's effective scale (native DPI times UI zoom) and uses a visible anchor when stale or off-screen; fallback does not overwrite the saved preference. The persisted x/y format is unchanged and does not record the scale at capture.
-- Animations are pre-generated as 72-frame JPEG sprite sheets (12x6 grid, 200x200 each frame) from `VIDEOS/*.mp4` source videos.
+- `animations/office/` contains a 900×720 empty room and eleven cropped RGBA sheets. Each row contains five frames. The first two rows are normal work and rest; residents have three more rows for two, three and four-or-more tasks. Furniture occlusion is baked into the alpha masks. `src/app/office/art.rs` defines the seat crops and back-to-front draw order, which differs from seat order where shadows overlap. Frames run forward and back at 250/150/120/95/75 ms for 0/1/2/3/4+ tasks before applying speed. If the camera or seating changes, update the crops and `src/app/office_view.rs` hover targets together.
+- `animations/office/report/frames.json` indexes the transparent `page_000.png` atlas at 12 fps. Seats 1–10 have 60 frames each. The lead replaces seat 0 for frames 24–41 of a trip. `src` is the atlas crop, `dst` is the destination on the 900×720 canvas, and `depth` is the insertion gap in `DRAW_ORDER`. All routes share the same reception point, so only one trip runs at a time.
+- The legacy grid uses 72-frame JPEG sheets (12×6, 200×200 per frame) from `VIDEOS/*.mp4`.
 
 ## Flow
 
 1. Companion reads OH_MY_OPENCODE_SLIM_COMPANION_SESSION_ID as the process that launched the singleton; display selection itself is activity-driven and may target any published live project.
 2. Acquires a singleton lock via file-based coordination to prevent duplicate instances.
-3. Loads agent sprite sheets embedded at compile time from `animations/` (`include_bytes!` in `src/gifs.rs`); `src/state.rs` is the Rust state module, not a data file.
-4. Renders animated overlays in an Egui window for each active session using that in-process state.
+3. Loads embedded office PNGs and caches their textures. `src/gifs.rs` handles the legacy JPEG fallback.
+4. Composites the in-scope sessions in one fixed-aspect window. Desk source indices map to publisher and task indices for hover details. All waiting publishers remain eligible for native attention. The launcher owns window placement independently of the office filter.
 5. Persistent state stores window geometry, size, config per project directory in `$XDG_DATA_HOME/opencode/storage/oh-my-opencode-slim/companion-state.json` (XDG fallback: `~/.local/share`).
 
 ## Integration
 
 - Acts as a UI visualization layer for OpenCode sessions, complementing the TS plugin.
 - Injected into OpenCode runtime via OH_MY_OPENCODE_SLIM_COMPANION_SESSION_ID environment variable.
-- `VIDEOS/` holds MP4 source media used to generate the runtime JPEG sprite sheets; release binaries embed the sheets from `animations/` via `include_bytes!` and never decode the MP4s.
+- `VIDEOS/` holds legacy MP4 source media. Release binaries embed the sheets from `animations/` via `include_bytes!` and never decode MP4s or open Blender files.
 - Serves as the visual anchor for agent activity indicators in the oh-my-opencode-slim ecosystem.
 
 ## Build and release ownership

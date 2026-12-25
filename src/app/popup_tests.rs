@@ -89,9 +89,15 @@ fn observed_input(
 
 fn render(ctx: &egui::Context) {
     let target = target();
-    assert!(
-        render_companion_menu(ctx, std::slice::from_ref(&target), &[], &target, false).is_none()
-    );
+    assert!(render_companion_menu(
+        ctx,
+        std::slice::from_ref(&target),
+        &[],
+        &target,
+        false,
+        Some(&mut None)
+    )
+    .is_none());
 }
 
 fn is_open(ctx: &egui::Context) -> bool {
@@ -170,6 +176,7 @@ struct NativePopup {
     ctx: egui::Context,
     next_input: Rc<RefCell<Option<egui::RawInput>>>,
     rendered: Rc<RefCell<Option<(egui::ViewportBuilder, egui::FullOutput)>>>,
+    office_project: RefCell<Option<String>>,
 }
 
 impl NativePopup {
@@ -198,7 +205,12 @@ impl NativePopup {
             ctx,
             next_input,
             rendered,
+            office_project: RefCell::new(None),
         }
+    }
+
+    fn office_project(&self) -> Option<String> {
+        self.office_project.borrow().clone()
     }
 
     fn frame(&self, input: egui::RawInput) -> NativeFrame {
@@ -221,8 +233,15 @@ impl NativePopup {
         let target = target();
         let mut selected = None;
         let root_output = self.ctx.run(root_input, |ctx| {
-            selected =
-                render_companion_menu(ctx, std::slice::from_ref(&target), &[], &target, false);
+            let mut office_project = self.office_project.borrow_mut();
+            selected = render_companion_menu(
+                ctx,
+                std::slice::from_ref(&target),
+                &[],
+                &target,
+                false,
+                Some(&mut *office_project),
+            );
         });
         assert_root_untouched(&root_output);
         let (builder, child_output) = self
@@ -930,6 +949,64 @@ fn popup_close_button_does_not_start_a_header_drag() {
         ));
         assert!(!released.commands().contains(&ViewportCommand::StartDrag));
         assert!(!is_open(&popup.ctx), "close hit must close the popup");
+    });
+}
+
+fn popup_text_bounds(frame: &NativeFrame, label: &str) -> egui::Rect {
+    frame
+        .child_output
+        .shapes
+        .iter()
+        .find_map(|clipped| {
+            if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                (text.galley.text() == label)
+                    .then(|| text.galley.rect.translate(text.pos.to_vec2()))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| panic!("popup text {label:?} not found"))
+}
+
+fn click_popup_at(popup: &NativePopup, pos: egui::Pos2) -> NativeFrame {
+    popup.frame(input(
+        popup_id(),
+        true,
+        pointer(pos, PointerButton::Primary, true),
+    ));
+    popup.frame(input(
+        popup_id(),
+        true,
+        pointer(pos, PointerButton::Primary, false),
+    ))
+}
+
+#[test]
+fn popup_office_view_switches_between_global_and_live_project() {
+    native_test(|| {
+        let popup = NativePopup::new();
+        popup.ready();
+        assert_eq!(popup.office_project(), None);
+
+        let ready = popup.frame(input(popup_id(), true, vec![]));
+        let combo = popup_text_bounds(&ready, "All projects").center();
+        click_popup_at(&popup, combo);
+        let menu = popup.frame(input(popup_id(), true, vec![]));
+        let project = popup_text_bounds(&menu, "popup-target").center();
+        let chosen = click_popup_at(&popup, project);
+        assert_eq!(chosen.selected, Some(CompanionMenuAction::OfficeChanged));
+        assert_eq!(popup.office_project().as_deref(), Some("/popup-target"));
+        assert!(is_open(&popup.ctx));
+
+        let after = popup.frame(input(popup_id(), true, vec![]));
+        let combo = popup_text_bounds(&after, "popup-target").center();
+        click_popup_at(&popup, combo);
+        let menu = popup.frame(input(popup_id(), true, vec![]));
+        let all = popup_text_bounds(&menu, "All projects").center();
+        let chosen = click_popup_at(&popup, all);
+        assert_eq!(chosen.selected, Some(CompanionMenuAction::OfficeChanged));
+        assert_eq!(popup.office_project(), None);
+        assert!(is_open(&popup.ctx));
     });
 }
 

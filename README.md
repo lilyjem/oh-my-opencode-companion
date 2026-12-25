@@ -10,6 +10,36 @@ The executable remains **`oh-my-opencode-slim-companion`**. Releases are public
 at [alvinunreal/oh-my-opencode-companion/releases](https://github.com/alvinunreal/oh-my-opencode-companion/releases).
 Normal users should let the plugin install and launch the companion.
 
+## Studio Row (this fork)
+
+The native office starts in **All projects** mode. Right-click and use
+**Office view** to show just one open project, including all its sessions.
+This filter is local to the window and independent of the preset target.
+If the last session in that project closes, the view returns to All projects.
+
+Seven residents keep their desks. Each reported task adds to its resident's
+workload. A badge shows the exact reported count starting at ×2. Animation
+tiers are rest, normal, two, three, and four or more tasks. Hover over a
+character for the source projects, sessions and available model details.
+Only tasks published by the plugin count; the office does not infer hidden
+orchestrator activity. Guest agents, including ACP, occupy up to four
+separate seats. The title shows the number of additional guests.
+
+When a task leaves a live project's active list, its character takes a folder
+to the orchestrator and returns to the desk. The trip takes about five seconds
+at normal speed. Work continues during the animation. Guests keep their seats
+until they return, and several departures from one desk can share a trip.
+
+A handoff is **not a success notification**. Paused, canceled or omitted
+tasks can look like finished tasks, and very short tasks can go unseen between
+updates. Switching projects clears the animation queue.
+
+Waiting-input alerts include sessions outside the filter. Hover over the
+highlighted title strip to see all waiting projects and session IDs.
+
+Build this fork to see the office; installing an upstream release does not
+include these changes. Blender is not needed to build or run the companion.
+
 ## Build and test
 
 Install stable Rust and a native desktop toolchain. On Debian/Ubuntu:
@@ -24,8 +54,9 @@ cargo test --locked
 
 macOS requires the Xcode command-line tools; Windows requires the MSVC toolchain
 and Windows SDK. The output is `target/release/oh-my-opencode-slim-companion`
-(`.exe` on Windows). Animations are embedded at compile time; see
-[`VIDEOS/README.md`](VIDEOS/README.md) to regenerate sprite sheets.
+(`.exe` on Windows). The office artwork in `animations/office/` is embedded at
+compile time. [`VIDEOS/README.md`](VIDEOS/README.md) covers only the legacy
+JPEG sheets.
 
 Release helper tests require Node.js 22, with no npm install or dependencies:
 

@@ -159,11 +159,14 @@ pub fn state_file_path() -> PathBuf {
         .join("companion-state.json")
 }
 
+pub(crate) fn try_read_state(path: &std::path::Path) -> std::io::Result<CompanionState> {
+    let raw = std::fs::read_to_string(path)?;
+    serde_json::from_str(&raw)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
 pub fn read_state(path: &std::path::Path) -> CompanionState {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    try_read_state(path).unwrap_or_default()
 }
 
 pub fn write_preset_request(
@@ -754,6 +757,33 @@ mod tests {
             read_state(&path).preset_requests[0].target_cwd.as_deref(),
             Some("/known")
         );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn try_read_state_distinguishes_malformed_or_missing_from_valid_empty() {
+        let path = temp_state_path("try-read");
+        assert!(super::try_read_state(&path).is_err());
+        assert!(read_state(&path).sessions.is_empty());
+
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for invalid in [
+            "",
+            r#"{"version":1,"sess"#,
+            r#"{"version":1,"sessions":[{"session_id":"a"}]}"#,
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(
+                super::try_read_state(&path).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
+
+        std::fs::write(&path, r#"{"version":1,"sessions":[]}"#).unwrap();
+        let state = super::try_read_state(&path).unwrap();
+        assert_eq!(state.version, 1);
+        assert!(state.sessions.is_empty());
+
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
