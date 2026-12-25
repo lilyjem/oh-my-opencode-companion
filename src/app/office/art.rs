@@ -1,4 +1,7 @@
+use std::collections::BTreeMap;
+
 use egui::{pos2, vec2, ColorImage, Context, Rect, TextureHandle, TextureId, TextureOptions};
+use serde::Deserialize;
 
 use crate::gifs::AnimationFrame;
 
@@ -10,6 +13,15 @@ const SHEET_COLS: usize = 5;
 const VISITOR_ROWS: usize = 2;
 const RESIDENT_ROWS: usize = 5;
 const PING_PONG: [usize; 8] = [0, 1, 2, 3, 4, 3, 2, 1];
+const REPORT_VERSION: u32 = 1;
+const REPORT_FPS: u32 = 12;
+const REPORT_SEAT_FRAMES: usize = 60;
+const REPORT_LEAD_FRAMES: usize = 18;
+const REPORT_META_BYTES: &[u8] = include_bytes!("../../../animations/office/report/frames.json");
+const REPORT_PAGES: &[(&str, &[u8])] = &[(
+    "page_000.png",
+    include_bytes!("../../../animations/office/report/page_000.png"),
+)];
 
 const BASE_BYTES: &[u8] = include_bytes!("../../../animations/office/office-base.png");
 const SEATS: [SeatSpec<'static>; SEAT_COUNT] = [
@@ -105,20 +117,247 @@ impl SeatArt {
     }
 }
 
+#[derive(Deserialize)]
+struct RawReportAtlas {
+    version: u32,
+    canvas: [u32; 2],
+    fps: u32,
+    lead_seat: usize,
+    pages: Vec<String>,
+    seats: BTreeMap<String, Vec<RawReportFrame>>,
+    lead: Vec<RawReportFrame>,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+struct RawReportFrame {
+    page: usize,
+    src: [u32; 4],
+    dst: [u32; 4],
+    depth: usize,
+}
+
+struct ReportPage {
+    texture: TextureHandle,
+    size: [usize; 2],
+}
+
+struct ReportArt {
+    fps: u32,
+    pages: Vec<ReportPage>,
+    seats: [Vec<RawReportFrame>; SEAT_COUNT - 1],
+    lead: Vec<RawReportFrame>,
+}
+
+impl ReportArt {
+    fn load_from(ctx: &Context, meta_bytes: &[u8], pages: &[(&str, &[u8])]) -> Option<Self> {
+        let mut meta: RawReportAtlas = serde_json::from_slice(meta_bytes)
+            .map_err(|err| crate::log::debug(format!("office report meta parse failed err={err}")))
+            .ok()?;
+        if meta.version != REPORT_VERSION
+            || meta.canvas != BASE_SIZE
+            || meta.fps != REPORT_FPS
+            || meta.lead_seat != 0
+        {
+            crate::log::debug(format!(
+                "office report meta header invalid version={} canvas={:?} fps={} lead_seat={}",
+                meta.version, meta.canvas, meta.fps, meta.lead_seat
+            ));
+            return None;
+        }
+        if meta.pages.is_empty() || meta.pages.len() != pages.len() {
+            crate::log::debug(format!(
+                "office report page count mismatch meta={} embedded={}",
+                meta.pages.len(),
+                pages.len()
+            ));
+            return None;
+        }
+
+        // Decode and validate every page and frame entry before uploading textures.
+        let mut decoded_pages = Vec::with_capacity(pages.len());
+        let mut page_sizes = Vec::with_capacity(pages.len());
+        for (meta_name, &(expected_name, bytes)) in meta.pages.iter().zip(pages.iter()) {
+            if meta_name != expected_name {
+                crate::log::debug(format!(
+                    "office report page name mismatch meta={meta_name:?} expected={expected_name:?}"
+                ));
+                return None;
+            }
+            let image = decode_png(bytes)
+                .map_err(|err| {
+                    crate::log::debug(format!(
+                        "office report page decode failed name={expected_name} err={err}"
+                    ))
+                })
+                .ok()?;
+            if image.size[0] == 0 || image.size[1] == 0 {
+                crate::log::debug(format!(
+                    "office report page empty name={expected_name} size={:?}",
+                    image.size
+                ));
+                return None;
+            }
+            page_sizes.push(image.size);
+            decoded_pages.push((expected_name, image));
+        }
+
+        if meta.seats.len() != SEAT_COUNT - 1 {
+            crate::log::debug(format!(
+                "office report seat count invalid count={}",
+                meta.seats.len()
+            ));
+            return None;
+        }
+        let mut seats = Vec::with_capacity(SEAT_COUNT - 1);
+        for seat in 1..SEAT_COUNT {
+            let Some(frames) = meta.seats.remove(&seat.to_string()) else {
+                crate::log::debug(format!("office report missing seat key={seat}"));
+                return None;
+            };
+            if frames.len() != REPORT_SEAT_FRAMES {
+                crate::log::debug(format!(
+                    "office report frame count invalid seat={seat} count={}",
+                    frames.len()
+                ));
+                return None;
+            }
+            for (idx, frame) in frames.iter().enumerate() {
+                if !report_frame_valid(*frame, &page_sizes) {
+                    crate::log::debug(format!(
+                        "office report frame invalid seat={seat} idx={idx} frame={{page:{} src:{:?} dst:{:?} depth:{}}}",
+                        frame.page, frame.src, frame.dst, frame.depth
+                    ));
+                    return None;
+                }
+            }
+            seats.push(frames);
+        }
+        if meta.lead.len() != REPORT_LEAD_FRAMES {
+            crate::log::debug(format!(
+                "office report lead frame count invalid count={}",
+                meta.lead.len()
+            ));
+            return None;
+        }
+        for (idx, frame) in meta.lead.iter().enumerate() {
+            if !report_frame_valid(*frame, &page_sizes) {
+                crate::log::debug(format!(
+                    "office report lead frame invalid idx={idx} frame={{page:{} src:{:?} dst:{:?} depth:{}}}",
+                    frame.page, frame.src, frame.dst, frame.depth
+                ));
+                return None;
+            }
+        }
+
+        let uploaded_pages = decoded_pages
+            .into_iter()
+            .map(|(name, image)| {
+                let size = image.size;
+                ReportPage {
+                    texture: ctx.load_texture(
+                        format!("office-report-{name}"),
+                        image,
+                        TextureOptions::NEAREST,
+                    ),
+                    size,
+                }
+            })
+            .collect();
+
+        Some(Self {
+            fps: meta.fps,
+            pages: uploaded_pages,
+            seats: seats.try_into().ok()?,
+            lead: meta.lead,
+        })
+    }
+
+    fn frame(
+        &self,
+        seat: usize,
+        elapsed: f64,
+        canvas: Rect,
+    ) -> Option<(AnimationFrame, Rect, usize)> {
+        if !elapsed.is_finite() || elapsed < 0.0 {
+            return None;
+        }
+        let idx = (elapsed * self.fps as f64).floor() as usize;
+        let entry = if seat == 0 {
+            self.lead.get(idx)?
+        } else {
+            self.seats.get(seat - 1)?.get(idx)?
+        };
+        let page = self.pages.get(entry.page)?;
+        let [sx, sy, sw, sh] = entry.src;
+        let [pw, ph] = page.size;
+        let uv = Rect::from_min_max(
+            pos2(sx as f32 / pw as f32, sy as f32 / ph as f32),
+            pos2((sx + sw) as f32 / pw as f32, (sy + sh) as f32 / ph as f32),
+        );
+        Some((
+            AnimationFrame {
+                texture_id: page.texture.id(),
+                uv,
+            },
+            seat_rect(entry.dst, canvas),
+            entry.depth,
+        ))
+    }
+}
+
+fn report_frame_valid(frame: RawReportFrame, page_sizes: &[[usize; 2]]) -> bool {
+    let Some(&[pw, ph]) = page_sizes.get(frame.page) else {
+        return false;
+    };
+    let [sx, sy, sw, sh] = frame.src;
+    sw > 0
+        && sh > 0
+        && (sx as usize)
+            .checked_add(sw as usize)
+            .is_some_and(|end| end <= pw)
+        && (sy as usize)
+            .checked_add(sh as usize)
+            .is_some_and(|end| end <= ph)
+        && rect_in_bounds(frame.dst)
+        && frame.depth <= SEAT_COUNT
+}
+
 pub(in crate::app) struct Art {
     base: TextureHandle,
     sheets: [SeatArt; SEAT_COUNT],
+    reports: Option<ReportArt>,
 }
 
 impl Art {
     pub(in crate::app) fn load(ctx: &Context) -> Option<Self> {
-        Self::load_from(ctx, BASE_BYTES, &SEATS)
+        Self::load_from_with_reports(ctx, BASE_BYTES, &SEATS, REPORT_META_BYTES, REPORT_PAGES)
     }
 
+    #[cfg(test)]
     fn load_from(
         ctx: &Context,
         base_bytes: &[u8],
         seats: &[SeatSpec<'_>; SEAT_COUNT],
+    ) -> Option<Self> {
+        Self::load_base(ctx, base_bytes, seats, None)
+    }
+
+    fn load_from_with_reports(
+        ctx: &Context,
+        base_bytes: &[u8],
+        seats: &[SeatSpec<'_>; SEAT_COUNT],
+        report_meta: &[u8],
+        report_pages: &[(&str, &[u8])],
+    ) -> Option<Self> {
+        let reports = ReportArt::load_from(ctx, report_meta, report_pages);
+        Self::load_base(ctx, base_bytes, seats, reports)
+    }
+
+    fn load_base(
+        ctx: &Context,
+        base_bytes: &[u8],
+        seats: &[SeatSpec<'_>; SEAT_COUNT],
+        reports: Option<ReportArt>,
     ) -> Option<Self> {
         let base_image = decode_png(base_bytes)
             .map_err(|err| crate::log::debug(format!("office base decode failed err={err}")))
@@ -176,7 +415,41 @@ impl Art {
             .try_into()
             .ok()?;
 
-        Some(Self { base, sheets })
+        Some(Self {
+            base,
+            sheets,
+            reports,
+        })
+    }
+
+    pub(in crate::app) fn has_reports(&self) -> bool {
+        self.reports.is_some()
+    }
+
+    pub(in crate::app) fn report_frame(
+        &self,
+        seat: usize,
+        elapsed: f64,
+        canvas: Rect,
+    ) -> Option<(AnimationFrame, Rect, usize)> {
+        self.reports.as_ref()?.frame(seat, elapsed, canvas)
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn test_with_report_depth(ctx: &Context, depth: usize) -> Self {
+        let (base_png, sheet_2) = tests::synthetic_office_assets();
+        let specs = tests::synthetic_seat_specs(&sheet_2);
+        let page_png = tests::encode_png(100, 60, [255, 0, 0, 128]);
+        let meta = serde_json::to_vec(&tests::valid_synthetic_report_meta(100, 60, depth)).unwrap();
+        let pages = [("page_000.png", page_png.as_slice())];
+        Self::load_from_with_reports(ctx, &base_png, &specs, &meta, &pages).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn test_without_reports(ctx: &Context) -> Self {
+        let (base_png, sheet_2) = tests::synthetic_office_assets();
+        let specs = tests::synthetic_seat_specs(&sheet_2);
+        Self::load_from(ctx, &base_png, &specs).unwrap()
     }
 
     pub(in crate::app) fn base_texture_id(&self) -> TextureId {
@@ -301,7 +574,7 @@ mod tests {
         SEATS, SEAT_COUNT, VISITOR_ROWS,
     };
 
-    fn encode_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    pub(super) fn encode_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
         let img = RgbaImage::from_pixel(width, height, Rgba(rgba));
         let mut out = Cursor::new(Vec::new());
         img.write_to(&mut out, ImageFormat::Png)
@@ -636,6 +909,236 @@ mod tests {
                 loaded.frame(0.0, 1.0, 0).uv,
                 "work/rest UV mismatch for {}",
                 seat.name
+            );
+        }
+    }
+
+    pub(super) fn valid_synthetic_report_meta(
+        page_w: u32,
+        page_h: u32,
+        depth: usize,
+    ) -> serde_json::Value {
+        let mut seats = serde_json::Map::new();
+        for seat in 1..SEAT_COUNT {
+            let frames: Vec<serde_json::Value> = (0..60)
+                .map(|i| {
+                    serde_json::json!({
+                        "page": 0,
+                        "src": [(i % 10) * 10, 0, 10, 20],
+                        "dst": [seat * 20, 10, 10, 20],
+                        "depth": depth,
+                    })
+                })
+                .collect();
+            seats.insert(seat.to_string(), serde_json::Value::Array(frames));
+        }
+        let lead: Vec<serde_json::Value> = (0..18)
+            .map(|i| {
+                serde_json::json!({
+                    "page": 0,
+                    "src": [(i % 5) * 20, 20, 20, 40],
+                    "dst": [500, 150, 20, 40],
+                    "depth": 1,
+                })
+            })
+            .collect();
+        assert!(page_w >= 100 && page_h >= 60);
+        serde_json::json!({
+            "version": 1,
+            "canvas": BASE_SIZE,
+            "fps": 12,
+            "lead_seat": 0,
+            "pages": ["page_000.png"],
+            "seats": seats,
+            "lead": lead,
+        })
+    }
+
+    pub(super) fn synthetic_office_assets() -> (Vec<u8>, Vec<u8>) {
+        (
+            encode_png(10, 8, [5, 10, 15, 255]),
+            encode_png(80, 32, [200, 100, 50, 128]),
+        )
+    }
+
+    pub(super) fn synthetic_seat_specs(sheet_2: &[u8]) -> [SeatSpec<'_>; SEAT_COUNT] {
+        std::array::from_fn(|i| SeatSpec {
+            name: "seat",
+            draw_rect: [i as u32 * 20, 10, 16, 16],
+            bytes: sheet_2,
+        })
+    }
+
+    #[test]
+    fn office_report_embedded_atlas_loads_all_seats_lead_and_validates_nearest() {
+        let ctx = Context::default();
+        let art = Art::load(&ctx).expect("load embedded office art");
+        assert!(art.has_reports());
+
+        let page_image =
+            image::load_from_memory_with_format(super::REPORT_PAGES[0].1, ImageFormat::Png)
+                .expect("decode embedded report page");
+        assert!(page_image.color().has_alpha());
+        let rgba = page_image.to_rgba8();
+        assert!(rgba.pixels().any(|p| p[3] == 0));
+        assert!(rgba.pixels().any(|p| p[3] > 0));
+
+        // Verify texture upload used NEAREST filtering for report page textures.
+        let mut saw_report_page = false;
+        let output = ctx.run(egui::RawInput::default(), |_ctx| {});
+        for (id, delta) in &output.textures_delta.set {
+            if let Some(frame) = art.report_frame(
+                1,
+                0.0,
+                Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 720.0)),
+            ) {
+                if *id == frame.0.texture_id {
+                    assert_eq!(delta.options, egui::TextureOptions::NEAREST);
+                    saw_report_page = true;
+                }
+            }
+        }
+        assert!(
+            saw_report_page,
+            "expected NEAREST texture delta for report page"
+        );
+
+        let canvas = Rect::from_min_size(pos2(10.0, 20.0), vec2(450.0, 360.0));
+        for seat in 1..SEAT_COUNT {
+            for frame_idx in 0..60 {
+                let elapsed = (frame_idx as f64 + 0.25) / 12.0;
+                let (frame, rect, depth) = art
+                    .report_frame(seat, elapsed, canvas)
+                    .unwrap_or_else(|| panic!("missing frame seat={seat} idx={frame_idx}"));
+                assert!(depth <= SEAT_COUNT);
+                assert!(rect.width() > 0.0 && rect.height() > 0.0);
+                assert!(canvas.contains_rect(rect.shrink(-0.01)));
+                assert!(frame.uv.min.x >= 0.0 && frame.uv.max.x <= 1.0);
+                assert!(frame.uv.min.y >= 0.0 && frame.uv.max.y <= 1.0);
+                assert!(frame.uv.width() > 0.0 && frame.uv.height() > 0.0);
+            }
+            assert!(art.report_frame(seat, 5.0, canvas).is_none());
+            assert!(art.report_frame(seat, -0.01, canvas).is_none());
+            assert!(art.report_frame(seat, f64::NAN, canvas).is_none());
+        }
+        for frame_idx in 0..18 {
+            let elapsed = (frame_idx as f64 + 0.25) / 12.0;
+            let (frame, rect, depth) = art
+                .report_frame(0, elapsed, canvas)
+                .unwrap_or_else(|| panic!("missing lead frame idx={frame_idx}"));
+            assert!(depth <= SEAT_COUNT);
+            assert!(canvas.contains_rect(rect.shrink(-0.01)));
+            assert!(frame.uv.width() > 0.0 && frame.uv.height() > 0.0);
+        }
+        assert!(art.report_frame(0, 1.5, canvas).is_none());
+        assert!(art.report_frame(0, -0.01, canvas).is_none());
+        assert!(art.report_frame(SEAT_COUNT, 0.0, canvas).is_none());
+    }
+
+    #[test]
+    fn office_report_load_rejects_invalid_metadata_and_keeps_office_art() {
+        let ctx = Context::default();
+        let (base_png, sheet_2) = synthetic_office_assets();
+        let specs = synthetic_seat_specs(&sheet_2);
+        let page_png = encode_png(100, 60, [255, 0, 0, 128]);
+        let pages = [("page_000.png", page_png.as_slice())];
+
+        // Valid arbitrary-size 1-page atlas with trailing depth 11 works without hardcoded dims.
+        let valid_json =
+            serde_json::to_vec(&valid_synthetic_report_meta(100, 60, SEAT_COUNT)).unwrap();
+        let valid_art = Art::load_from_with_reports(&ctx, &base_png, &specs, &valid_json, &pages)
+            .expect("office art should load");
+        assert!(valid_art.has_reports());
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 720.0));
+        let (frame, rect, depth) = valid_art.report_frame(1, 0.0, canvas).unwrap();
+        assert_eq!(depth, SEAT_COUNT);
+        assert_eq!(
+            rect,
+            Rect::from_min_size(pos2(20.0, 10.0), vec2(10.0, 20.0))
+        );
+        assert_eq!(
+            frame.uv,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(0.1, 20.0 / 60.0))
+        );
+
+        let mut cases: Vec<(&str, Vec<u8>, Vec<(&str, &[u8])>)> = Vec::new();
+        cases.push(("malformed-json", b"{broken".to_vec(), pages.to_vec()));
+        cases.push((
+            "corrupt-page",
+            valid_json.clone(),
+            vec![("page_000.png", b"not-a-png")],
+        ));
+        cases.push(("missing-page", valid_json.clone(), Vec::new()));
+        cases.push((
+            "wrong-page-name",
+            valid_json.clone(),
+            vec![("other.png", page_png.as_slice())],
+        ));
+
+        let mutate = |label: &'static str, f: fn(&mut serde_json::Value)| {
+            let mut value = valid_synthetic_report_meta(100, 60, 2);
+            f(&mut value);
+            (label, serde_json::to_vec(&value).unwrap(), pages.to_vec())
+        };
+        cases.push(mutate("bad-version", |v| {
+            v["version"] = serde_json::json!(2)
+        }));
+        cases.push(mutate("bad-canvas", |v| {
+            v["canvas"] = serde_json::json!([800, 600])
+        }));
+        cases.push(mutate("bad-fps", |v| v["fps"] = serde_json::json!(24)));
+        cases.push(mutate("bad-lead-seat", |v| {
+            v["lead_seat"] = serde_json::json!(1)
+        }));
+        cases.push(mutate("seat-keys-0-to-9", |v| {
+            let removed = v["seats"].as_object_mut().unwrap().remove("10").unwrap();
+            v["seats"]
+                .as_object_mut()
+                .unwrap()
+                .insert("0".into(), removed);
+        }));
+        cases.push(mutate("missing-seat-10", |v| {
+            v["seats"].as_object_mut().unwrap().remove("10");
+        }));
+        cases.push(mutate("extra-seat-11", |v| {
+            let copy = v["seats"]["1"].clone();
+            v["seats"]
+                .as_object_mut()
+                .unwrap()
+                .insert("11".into(), copy);
+        }));
+        cases.push(mutate("short-seat-frames", |v| {
+            v["seats"]["1"].as_array_mut().unwrap().pop();
+        }));
+        cases.push(mutate("short-lead-frames", |v| {
+            v["lead"].as_array_mut().unwrap().pop();
+        }));
+        cases.push(mutate("page-index-oob", |v| {
+            v["seats"]["1"][0]["page"] = serde_json::json!(1);
+        }));
+        cases.push(mutate("src-oob-width", |v| {
+            v["seats"]["1"][0]["src"] = serde_json::json!([95, 0, 10, 20]);
+        }));
+        cases.push(mutate("src-zero-height", |v| {
+            v["seats"]["1"][0]["src"] = serde_json::json!([0, 0, 10, 0]);
+        }));
+        cases.push(mutate("dst-oob-canvas", |v| {
+            v["lead"][0]["dst"] = serde_json::json!([890, 0, 20, 40]);
+        }));
+        cases.push(mutate("dst-zero-width", |v| {
+            v["seats"]["1"][0]["dst"] = serde_json::json!([0, 0, 0, 20]);
+        }));
+        cases.push(mutate("depth-oob", |v| {
+            v["seats"]["1"][0]["depth"] = serde_json::json!(SEAT_COUNT + 1);
+        }));
+
+        for (label, meta, case_pages) in cases {
+            let art = Art::load_from_with_reports(&ctx, &base_png, &specs, &meta, &case_pages)
+                .unwrap_or_else(|| panic!("{label}: office art must stay loaded"));
+            assert!(!art.has_reports(), "{label}: reports must be disabled");
+            assert!(
+                art.report_frame(1, 0.0, canvas).is_none(),
+                "{label}: report_frame must return None"
             );
         }
     }

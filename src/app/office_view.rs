@@ -125,9 +125,38 @@ pub(super) fn render_office_session(
         );
 
         // DRAW_ORDER is camera depth; seat order still indexes sheets and anchors.
-        for &seat_index in &DRAW_ORDER {
+        let reporter = (1..SEAT_COUNT).find_map(|seat_index| {
+            let elapsed = office.report_time(seat_index)?;
+            let frame = art.report_frame(seat_index, elapsed, canvas)?;
+            Some((seat_index, elapsed, frame))
+        });
+        let lead = reporter.and_then(|(_, elapsed, _)| {
+            if (2.0..3.5).contains(&elapsed) {
+                art.report_frame(0, elapsed - 2.0, canvas)
+            } else {
+                None
+            }
+        });
+        let draw_replacements = |gap: usize| {
+            if let Some((frame, rect, depth)) = lead {
+                if depth == gap {
+                    painter.image(frame.texture_id, rect, frame.uv, egui::Color32::WHITE);
+                }
+            }
+            if let Some((_, _, (frame, rect, depth))) = reporter {
+                if depth == gap {
+                    painter.image(frame.texture_id, rect, frame.uv, egui::Color32::WHITE);
+                }
+            }
+        };
+
+        for (gap, &seat_index) in DRAW_ORDER.iter().enumerate() {
+            draw_replacements(gap);
             let seat = &seats[seat_index];
-            if seat.agent.is_none() {
+            if seat.agent.is_none()
+                || reporter.is_some_and(|(s, _, _)| s == seat_index)
+                || (seat_index == 0 && lead.is_some())
+            {
                 continue;
             }
             let sheet = &sheets[seat_index];
@@ -139,6 +168,7 @@ pub(super) fn render_office_session(
                 egui::Color32::WHITE,
             );
         }
+        draw_replacements(DRAW_ORDER.len());
 
         // Draw cues after every sprite so overlapping crops cannot hide them.
         // Each dot sits just above-right of its head anchor.
@@ -302,5 +332,321 @@ mod tests {
                 assert!(canvas.contains(head_marker(canvas, index)));
             }
         }
+    }
+
+    fn test_session(id: &str, status: &str, agents: &[&str], ids: &[&str]) -> super::SessionInfo {
+        super::SessionInfo {
+            session_id: id.to_string(),
+            cwd: "/proj".to_string(),
+            active_agents: agents.iter().map(|a| (*a).to_string()).collect(),
+            active_agent_details: agents
+                .iter()
+                .zip(ids.iter())
+                .map(|(agent, sid)| crate::state::CompanionAgentDetail {
+                    session_id: (*sid).to_string(),
+                    agent: (*agent).to_string(),
+                    model: None,
+                    variant: None,
+                })
+                .collect(),
+            active_agent: None,
+            status: status.to_string(),
+            attention_seq: 0,
+            pid: Some(1),
+            config: None,
+            preset: None,
+        }
+    }
+
+    fn collect_meshes_and_texts(
+        shape: &eframe::egui::epaint::Shape,
+        meshes: &mut Vec<(eframe::egui::TextureId, Rect, Rect)>,
+        texts: &mut Vec<String>,
+    ) {
+        match shape {
+            eframe::egui::epaint::Shape::Mesh(mesh) => {
+                let mut min_p = pos2(f32::INFINITY, f32::INFINITY);
+                let mut max_p = pos2(f32::NEG_INFINITY, f32::NEG_INFINITY);
+                let mut min_u = pos2(f32::INFINITY, f32::INFINITY);
+                let mut max_u = pos2(f32::NEG_INFINITY, f32::NEG_INFINITY);
+                for v in &mesh.vertices {
+                    min_p = min_p.min(v.pos);
+                    max_p = max_p.max(v.pos);
+                    min_u = min_u.min(v.uv);
+                    max_u = max_u.max(v.uv);
+                }
+                meshes.push((
+                    mesh.texture_id,
+                    Rect::from_min_max(min_p, max_p),
+                    Rect::from_min_max(min_u, max_u),
+                ));
+            }
+            eframe::egui::epaint::Shape::Text(text) => texts.push(text.galley.text().to_string()),
+            eframe::egui::epaint::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_meshes_and_texts(shape, meshes, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_frame(
+        ctx: &eframe::egui::Context,
+        sessions: &[super::SessionInfo],
+        office: &super::Office,
+        art: &super::Art,
+        time_seconds: f64,
+    ) -> (
+        Vec<(eframe::egui::TextureId, Rect, Rect)>,
+        Vec<String>,
+        Rect,
+    ) {
+        let raw = eframe::egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 288.0))),
+            ..Default::default()
+        };
+        let mut canvas = Rect::NOTHING;
+        let output = ctx.run(raw, |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                canvas = art.base_rect(super::surface_rect(360.0, 288.0));
+                super::render_office_session(
+                    ui,
+                    ctx,
+                    sessions,
+                    None,
+                    office,
+                    art,
+                    120.0,
+                    1.0,
+                    time_seconds,
+                    360.0,
+                    288.0,
+                );
+            });
+        });
+        let mut meshes = Vec::new();
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_meshes_and_texts(&clipped.shape, &mut meshes, &mut texts);
+        }
+        (meshes, texts, canvas)
+    }
+
+    fn expected_draw_list(
+        office: &super::Office,
+        art: &super::Art,
+        canvas: Rect,
+        time_seconds: f64,
+        reporter: Option<(usize, f64)>,
+    ) -> Vec<(eframe::egui::TextureId, Rect, Rect)> {
+        let sheets = art.sheets();
+        let seats = office.seats();
+        let rep = reporter.and_then(|(seat, elapsed)| {
+            art.report_frame(seat, elapsed, canvas)
+                .map(|(anim, rect, depth)| (seat, anim, rect, depth))
+        });
+        let lead = reporter.and_then(|(_, elapsed)| {
+            if (2.0..3.5).contains(&elapsed) && rep.is_some() {
+                art.report_frame(0, elapsed - 2.0, canvas)
+            } else {
+                None
+            }
+        });
+
+        let mut expected = vec![(
+            art.base_texture_id(),
+            canvas,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        )];
+        for (gap, &seat_index) in super::DRAW_ORDER.iter().enumerate() {
+            if let Some((anim, rect, depth)) = &lead {
+                if *depth == gap {
+                    expected.push((anim.texture_id, *rect, anim.uv));
+                }
+            }
+            if let Some((_, anim, rect, depth)) = &rep {
+                if *depth == gap {
+                    expected.push((anim.texture_id, *rect, anim.uv));
+                }
+            }
+            let seat = &seats[seat_index];
+            if seat.agent.is_none()
+                || rep.as_ref().is_some_and(|(s, _, _, _)| *s == seat_index)
+                || (seat_index == 0 && lead.is_some())
+            {
+                continue;
+            }
+            let sheet = &sheets[seat_index];
+            let frame = sheet.frame(time_seconds, 1.0, seat.source_indices.len());
+            expected.push((frame.texture_id, sheet.rect(canvas), frame.uv));
+        }
+        if let Some((anim, rect, depth)) = &lead {
+            if *depth == super::DRAW_ORDER.len() {
+                expected.push((anim.texture_id, *rect, anim.uv));
+            }
+        }
+        if let Some((_, anim, rect, depth)) = &rep {
+            if *depth == super::DRAW_ORDER.len() {
+                expected.push((anim.texture_id, *rect, anim.uv));
+            }
+        }
+        expected
+    }
+
+    #[test]
+    fn office_report_render_covers_all_ten_seats_lead_window_depth_and_no_duplicates() {
+        let ctx = eframe::egui::Context::default();
+        let art = super::Art::load(&ctx).expect("load embedded office art");
+        let roles = [
+            "observer", "council", "oracle", "designer", "explorer", "fixer", "v1", "v2", "v3",
+            "v4",
+        ];
+
+        for (seat_offset, role) in roles.iter().enumerate() {
+            let seat = seat_offset + 1;
+            let mut office = super::Office::new();
+            let (initial, departed) = if seat < super::super::office::RESIDENT_COUNT {
+                (
+                    vec![test_session("s1", "busy", &[role], &["t1"])],
+                    vec![test_session("s1", "busy", &[], &[])],
+                )
+            } else {
+                let all = ["v1", "v2", "v3", "v4"];
+                let ids = ["t1", "t2", "t3", "t4"];
+                let keep_idx: Vec<_> = (0..4).filter(|&i| all[i] != *role).collect();
+                (
+                    vec![test_session("s1", "busy", &all, &ids)],
+                    vec![test_session(
+                        "s1",
+                        "busy",
+                        &keep_idx.iter().map(|&i| all[i]).collect::<Vec<_>>(),
+                        &keep_idx.iter().map(|&i| ids[i]).collect::<Vec<_>>(),
+                    )],
+                )
+            };
+            office.update_sessions(&initial, None);
+            office.update_sessions(&departed, None);
+            assert!(!office.advance_reports(0.0, 1.0));
+            assert_eq!(office.report_time(seat), Some(0.0));
+
+            for elapsed in [0.0_f64, 0.5, 1.9, 2.0, 2.7, 3.49, 3.5, 4.9] {
+                assert!(!office.advance_reports(elapsed, 1.0));
+                let (meshes, _, canvas) = render_frame(&ctx, &departed, &office, &art, 0.3);
+                let expected =
+                    expected_draw_list(&office, &art, canvas, 0.3, Some((seat, elapsed)));
+                assert_eq!(meshes, expected, "seat={seat} elapsed={elapsed}");
+
+                let lead_tex = art.sheets()[0].frame(0.3, 1.0, 0).texture_id;
+                let seat_tex = art.sheets()[seat].frame(0.3, 1.0, 0).texture_id;
+                let lead_report_tex = art.report_frame(0, 0.0, canvas).unwrap().0.texture_id;
+                let in_handover = (2.0..3.5).contains(&elapsed);
+                assert_eq!(
+                    meshes.iter().any(|(id, _, _)| *id == lead_tex),
+                    !in_handover,
+                    "lead original visibility seat={seat} elapsed={elapsed}"
+                );
+                assert!(
+                    !meshes.iter().any(|(id, _, _)| *id == seat_tex),
+                    "reporter original must be skipped seat={seat} elapsed={elapsed}"
+                );
+                let report_draws = meshes
+                    .iter()
+                    .filter(|(id, _, _)| *id == lead_report_tex)
+                    .count();
+                assert_eq!(
+                    report_draws,
+                    if in_handover { 2 } else { 1 },
+                    "exact replacement count seat={seat} elapsed={elapsed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn office_report_render_keeps_badges_waiting_prompt_and_returns_with_latest_load() {
+        let ctx = eframe::egui::Context::default();
+        let art = super::Art::load(&ctx).expect("load embedded office art");
+        let mut office = super::Office::new();
+        let two = vec![test_session(
+            "s1",
+            "waiting-input",
+            &["fixer", "fixer"],
+            &["f1", "f2"],
+        )];
+        office.update_sessions(&two, None);
+        let one = vec![test_session("s1", "waiting-input", &["fixer"], &["f2"])];
+        office.update_sessions(&one, None);
+        assert!(!office.advance_reports(0.0, 1.0));
+
+        // While reporting, fixer receives 4 tasks; badge shows ×4 and waiting text stays visible.
+        let four = vec![test_session(
+            "s1",
+            "waiting-input",
+            &["fixer", "fixer", "fixer", "fixer"],
+            &["f2", "f3", "f4", "f5"],
+        )];
+        office.update_sessions(&four, None);
+        assert!(!office.advance_reports(2.5, 1.0));
+        let (meshes, texts, canvas) = render_frame(&ctx, &four, &office, &art, 0.3);
+        assert!(texts.iter().any(|t| t == "×4"), "texts={texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("Needs input: proj · s1")),
+            "texts={texts:?}"
+        );
+        assert_eq!(
+            meshes,
+            expected_draw_list(&office, &art, canvas, 0.3, Some((6, 2.5)))
+        );
+
+        // On return (t = 5.0), original fixer sprite uses the fresh 4-task UV row.
+        assert!(!office.advance_reports(5.0, 1.0));
+        assert_eq!(office.report_time(6), None);
+        let (after_meshes, after_texts, after_canvas) =
+            render_frame(&ctx, &four, &office, &art, 0.3);
+        assert!(after_texts.iter().any(|t| t == "×4"));
+        let fixer_expected = art.sheets()[6].frame(0.3, 1.0, 4);
+        assert!(after_meshes
+            .iter()
+            .any(|(id, rect, uv)| *id == fixer_expected.texture_id
+                && *rect == art.sheets()[6].rect(after_canvas)
+                && *uv == fixer_expected.uv));
+        assert_eq!(
+            after_meshes,
+            expected_draw_list(&office, &art, after_canvas, 0.3, None)
+        );
+    }
+
+    #[test]
+    fn office_report_render_handles_trailing_depth_eleven_and_disabled_fallback() {
+        let ctx = eframe::egui::Context::default();
+        let trailing_art = super::Art::test_with_report_depth(&ctx, super::DRAW_ORDER.len());
+        let mut office = super::Office::new();
+        let initial = vec![test_session("s1", "busy", &["observer"], &["o1"])];
+        office.update_sessions(&initial, None);
+        let done = vec![test_session("s1", "busy", &[], &[])];
+        office.update_sessions(&done, None);
+        assert!(!office.advance_reports(0.0, 1.0));
+        let (meshes, _, canvas) = render_frame(&ctx, &done, &office, &trailing_art, 0.3);
+        let report_frame = trailing_art.report_frame(1, 0.0, canvas).unwrap();
+        assert_eq!(report_frame.2, super::DRAW_ORDER.len());
+        assert_eq!(
+            meshes.last().copied(),
+            Some((report_frame.0.texture_id, report_frame.1, report_frame.0.uv))
+        );
+
+        // When report art is unavailable/disabled, active report_time falls back to seated sprites.
+        let disabled_art = super::Art::test_without_reports(&ctx);
+        assert!(!disabled_art.has_reports());
+        assert!(!office.advance_reports(2.5, 1.0));
+        let (fb_meshes, _, fb_canvas) = render_frame(&ctx, &done, &office, &disabled_art, 0.3);
+        assert_eq!(
+            fb_meshes,
+            expected_draw_list(&office, &disabled_art, fb_canvas, 0.3, None)
+        );
+        let observer_tex = disabled_art.sheets()[1].frame(0.3, 1.0, 0).texture_id;
+        let lead_tex = disabled_art.sheets()[0].frame(0.3, 1.0, 0).texture_id;
+        assert!(fb_meshes.iter().any(|(id, _, _)| *id == observer_tex));
+        assert!(fb_meshes.iter().any(|(id, _, _)| *id == lead_tex));
     }
 }

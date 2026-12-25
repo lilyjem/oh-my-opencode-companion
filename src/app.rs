@@ -757,6 +757,9 @@ impl CompanionApp {
         let rx = start_watcher(state_path.clone());
 
         let office_art = office::art::Art::load(&cc.egui_ctx);
+        let office_reports_enabled = office_art
+            .as_ref()
+            .is_some_and(office::art::Art::has_reports);
 
         Self {
             state_path,
@@ -795,8 +798,7 @@ impl CompanionApp {
             office_project: None,
             office_anchor: None,
             office_dirty: true,
-            // Enable once approved report assets load in Art.
-            office_reports_enabled: false,
+            office_reports_enabled,
         }
     }
 
