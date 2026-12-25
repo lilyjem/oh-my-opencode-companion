@@ -12,12 +12,21 @@ Normal users should let the plugin install and launch the companion.
 
 ## Studio Row (this fork)
 
-The native window shows one office for the selected project. Seven residents
-stay at their desks and switch between working and resting. Other agents,
-including ACP agents, take up to four guest desks. A count shows additional
-guests. Hover over a character for the agent and available model details.
-Changing the active roster does not resize the office. Right-click for
-project and preset controls as before.
+The native office starts in **All projects** mode. Right-click and use
+**Office view** to show just one open project, including all its sessions.
+This filter is local to the window and independent of the preset target.
+If the last session in that project closes, the view returns to All projects.
+
+Seven residents keep their desks. Each reported task adds to its resident's
+workload. A badge shows the exact reported count starting at ×2. Animation
+tiers are rest, normal, two, three, and four or more tasks. Hover over a
+character for the source projects, sessions and available model details.
+Only tasks published by the plugin count; the office does not infer hidden
+orchestrator activity. Guest agents, including ACP, occupy up to four
+separate seats. The title shows the number of additional guests.
+
+Waiting-input alerts include sessions outside the filter. Hover over the
+highlighted title strip to see all waiting projects and session IDs.
 
 Build this fork to see the office; installing an upstream release does not
 include these changes. Blender is not needed to build or run the companion.

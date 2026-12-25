@@ -49,27 +49,58 @@ fn head_marker(canvas: egui::Rect, seat_index: usize) -> egui::Pos2 {
     head_rect(canvas, seat_index).right_top()
 }
 
-pub(super) fn seat_hover_text(seat: &Seat, session: &SessionInfo) -> Option<String> {
-    let details: Vec<String> = seat
-        .source_indices
-        .iter()
-        .filter_map(|&index| {
-            matching_detail(session, index)
-                .map(agent_detail_tooltip)
-                .or_else(|| session.active_agents.get(index).cloned())
+pub(super) fn seat_hover_text(
+    office: &Office,
+    seat: &Seat,
+    sessions: &[SessionInfo],
+) -> Option<String> {
+    if !seat.is_active() {
+        return seat.agent.clone();
+    }
+    let mut projects = std::collections::BTreeMap::<&str, Vec<String>>::new();
+    for &index in &seat.source_indices {
+        let (publisher, task) = office.source(index)?;
+        let session = sessions.get(publisher)?;
+        let mut text = matching_detail(session, task)
+            .map(agent_detail_tooltip)
+            .or_else(|| session.active_agents.get(task).cloned())?;
+        if sessions.len() > 1 {
+            text = format!("{} · {text}", session.session_id);
+        }
+        projects.entry(&session.cwd).or_default().push(text);
+    }
+    let sections: Vec<_> = projects
+        .into_iter()
+        .map(|(cwd, tasks)| {
+            let body = tasks.join("\n\n");
+            if sessions.len() == 1 {
+                body
+            } else {
+                format!("{cwd} ×{}\n{body}", tasks.len())
+            }
         })
         .collect();
-    if details.is_empty() {
-        seat.agent.clone()
+    Some(sections.join("\n\n"))
+}
+
+fn waiting_title(s: &SessionInfo, others: usize, title: &str) -> String {
+    let more = if others == 0 {
+        String::new()
     } else {
-        Some(details.join("\n\n"))
-    }
+        format!(" (+{others})")
+    };
+    format!(
+        "Needs input{more}: {} · {} | {title}",
+        project_display_name(&s.cwd),
+        s.session_id
+    )
 }
 
 pub(super) fn render_office_session(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
-    session: &SessionInfo,
+    sessions: &[SessionInfo],
+    project: Option<&str>,
     office: &Office,
     art: &Art,
     current_size: f32,
@@ -100,7 +131,7 @@ pub(super) fn render_office_session(
                 continue;
             }
             let sheet = &sheets[seat_index];
-            let frame = sheet.frame(time_seconds, speed, seat.is_active());
+            let frame = sheet.frame(time_seconds, speed, seat.source_indices.len());
             painter.image(
                 frame.texture_id,
                 sheet.rect(canvas),
@@ -117,6 +148,24 @@ pub(super) fn render_office_session(
                 continue;
             }
             let marker = head_marker(canvas, seat_index);
+            let count = seat.source_indices.len();
+            if count > 1 {
+                let color = match count {
+                    2 => egui::Color32::from_rgb(255, 219, 111),
+                    3 => egui::Color32::from_rgb(255, 169, 86),
+                    _ => egui::Color32::from_rgb(255, 129, 112),
+                };
+                let font = egui::FontId::proportional((current_size * 0.08).clamp(9.0, 13.0));
+                let label = painter.layout_no_wrap(format!("×{count}"), font, color);
+                let rect = egui::Rect::from_center_size(marker, label.size());
+                painter.rect_filled(
+                    rect.expand2(egui::vec2(2.0, 0.5)),
+                    4.0,
+                    egui::Color32::from_rgb(67, 45, 38),
+                );
+                painter.galley(rect.min, label, color);
+                continue;
+            }
             painter.circle_filled(marker, radius + 1.0, egui::Color32::from_black_alpha(150));
             if seat.is_active() {
                 painter.circle_filled(marker, radius, egui::Color32::from_rgb(245, 190, 75));
@@ -139,26 +188,54 @@ pub(super) fn render_office_session(
         }
         let response = ui.interact(
             head_rect(canvas, seat_index),
-            egui::Id::new(("companion-office-seat", &session.session_id, seat_index)),
+            egui::Id::new(("companion-office-seat", project, seat_index)),
             egui::Sense::hover(),
         );
         if response.hovered() {
-            if let Some(text) = seat_hover_text(seat, session) {
+            if let Some(text) = seat_hover_text(office, seat, sessions) {
                 response.on_hover_text(text);
             }
         }
     }
 
+    let mut requests = sessions
+        .iter()
+        .rev()
+        .filter(|s| s.status == "waiting-input");
+    let waiting = requests.next();
+    let title = match (project, sessions) {
+        (Some(cwd), _) => project_display_name(cwd),
+        (None, [only]) => project_display_name(&only.cwd),
+        (None, _) => format!("All projects · {} sessions", sessions.len()),
+    };
+    let title = if let Some(s) = waiting {
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(0.0, win_h - (current_size * 0.15).clamp(13.0, 30.0)),
+            egui::pos2(win_w, win_h),
+        );
+        let response = ui.interact(rect, egui::Id::new("office-waiting"), egui::Sense::hover());
+        if response.hovered() {
+            let list: Vec<_> = sessions
+                .iter()
+                .filter(|s| s.status == "waiting-input")
+                .map(|s| format!("{} · {}", s.cwd, s.session_id))
+                .collect();
+            response.on_hover_text(list.join("\n"));
+        }
+        waiting_title(s, requests.count(), &title)
+    } else {
+        title
+    };
     paint_title_strip(
         ui,
         ctx,
         win_w,
         win_h,
         current_size,
-        &project_display_name(&session.cwd),
+        &title,
         office.overflow(),
     );
-    if let Some(stroke) = attention_stroke(&session.status) {
+    if let Some(stroke) = waiting.and_then(|s| attention_stroke(&s.status)) {
         paint_outline(ui.painter(), waiting_outline_rect(win_w, win_h), stroke);
     }
 }
@@ -168,6 +245,18 @@ mod tests {
     use eframe::egui::{pos2, vec2, Rect};
 
     use super::{head_half_base, head_marker, head_rect, HEAD_ANCHORS, SEAT_COUNT};
+
+    #[test]
+    fn waiting_count_precedes_long_names_so_it_survives_truncation() {
+        let s: super::SessionInfo = serde_json::from_str(
+            r#"{"session_id":"child-2","cwd":"/work/alpha","status":"waiting-input"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            super::waiting_title(&s, 2, "All projects"),
+            "Needs input (+2): alpha · child-2 | All projects"
+        );
+    }
 
     #[test]
     fn head_boxes_and_markers_follow_base_anchors_without_overlap() {

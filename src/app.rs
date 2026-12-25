@@ -360,6 +360,18 @@ fn canonical_project_key(cwd: &str) -> String {
         .unwrap_or_else(|| cwd.to_string())
 }
 
+fn cached_project_key(
+    project_keys: &mut std::collections::BTreeMap<String, String>,
+    cwd: &str,
+) -> String {
+    if let Some(key) = project_keys.get(cwd) {
+        return key.clone();
+    }
+    let key = canonical_project_key(cwd);
+    project_keys.insert(cwd.to_string(), key.clone());
+    key
+}
+
 fn agent_detail_tooltip(detail: &CompanionAgentDetail) -> String {
     let mut lines = vec![detail.agent.clone()];
     if let Some(model) = detail.model.as_deref() {
@@ -381,6 +393,21 @@ fn attention_type_for_status(status: &str) -> Option<egui::UserAttentionType> {
 fn attention_key(session: &SessionInfo) -> Option<(String, u64)> {
     attention_type_for_status(&session.status)
         .map(|_| (session.session_id.clone(), session.attention_seq))
+}
+
+fn attention_change(
+    previous: &mut Vec<(String, u64)>,
+    sessions: &[SessionInfo],
+) -> Option<egui::UserAttentionType> {
+    let next: Vec<_> = sessions.iter().filter_map(attention_key).collect();
+    let notify = next.iter().any(|key| !previous.contains(key));
+    let reset = next.is_empty() && !previous.is_empty();
+    *previous = next;
+    if notify {
+        attention_type_for_status("waiting-input")
+    } else {
+        reset.then_some(egui::UserAttentionType::Reset)
+    }
 }
 
 fn attention_stroke(status: &str) -> Option<egui::Stroke> {
@@ -478,6 +505,7 @@ struct PresetMenuAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CompanionMenuAction {
+    OfficeChanged,
     SelectProject(String),
     SelectKnownProject(String),
     SelectPreset(PresetMenuAction),
@@ -601,6 +629,55 @@ fn project_display_name(cwd: &str) -> String {
         .to_string()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OfficeAnchor {
+    session_id: String,
+    project_key: String,
+    rank: usize,
+}
+
+fn retain_alive_sessions(
+    sessions: &mut Vec<SessionInfo>,
+    has_modern_config: bool,
+    is_alive: impl Fn(u32) -> bool,
+) -> bool {
+    let before = sessions.len();
+    sessions.retain(|s| s.pid.map(&is_alive).unwrap_or(!has_modern_config));
+    before != sessions.len()
+}
+
+fn resolve_office_anchor(
+    latched: &mut Option<OfficeAnchor>,
+    sessions: &[SessionInfo],
+    owner_session_id: Option<&str>,
+    project_key_for: impl FnOnce(&str) -> String,
+) -> (String, String, usize) {
+    if let Some(anchor) = latched.as_ref() {
+        return (
+            anchor.session_id.clone(),
+            anchor.project_key.clone(),
+            anchor.rank,
+        );
+    }
+    let idx = sessions
+        .iter()
+        .position(|s| Some(s.session_id.as_str()) == owner_session_id)
+        .unwrap_or(0);
+    let session = &sessions[idx];
+    let anchor = OfficeAnchor {
+        session_id: session.session_id.clone(),
+        project_key: project_key_for(&session.cwd),
+        rank: idx,
+    };
+    let result = (
+        anchor.session_id.clone(),
+        anchor.project_key.clone(),
+        anchor.rank,
+    );
+    *latched = Some(anchor);
+    result
+}
+
 pub struct CompanionApp {
     state_path: std::path::PathBuf,
     owner_session_id: Option<String>,
@@ -626,7 +703,7 @@ pub struct CompanionApp {
     preset_target_session_id: Option<String>,
     preset_target_cwd: Option<String>,
     menu_known_target_cwd: Option<String>,
-    last_attention_key: Option<(String, u64)>,
+    attention_keys: Vec<(String, u64)>,
     preset_request_seq: u64,
     position_write_generation: Arc<AtomicU64>,
     pending_window_positions: std::collections::BTreeMap<String, (WindowPositionState, u64)>,
@@ -634,7 +711,9 @@ pub struct CompanionApp {
     niri_generation: Arc<AtomicU64>,
     office: office::Office,
     office_art: Option<office::art::Art>,
-    office_session_id: Option<String>,
+    office_project: Option<String>,
+    office_anchor: Option<OfficeAnchor>,
+    office_dirty: bool,
 }
 
 impl CompanionApp {
@@ -649,7 +728,7 @@ impl CompanionApp {
             owner_session_id,
             state.sessions.len()
         ));
-        let sessions = state.sessions;
+        let mut sessions = state.sessions;
         let known_projects = state.known_projects;
         let window_positions = state.window_positions;
 
@@ -659,6 +738,7 @@ impl CompanionApp {
         let mut loop_style = "classic".to_string();
         let mut speed = normalized_speed(f32::NAN);
         let has_modern_config = state.config.is_some();
+        retain_alive_sessions(&mut sessions, has_modern_config, is_pid_alive);
         let applied_config = config_key(config_for_owner(
             &sessions,
             owner_session_id.as_deref(),
@@ -703,7 +783,7 @@ impl CompanionApp {
             preset_target_session_id: None,
             preset_target_cwd: None,
             menu_known_target_cwd: None,
-            last_attention_key: None,
+            attention_keys: Vec::new(),
             preset_request_seq: 0,
             position_write_generation: Arc::new(AtomicU64::new(0)),
             pending_window_positions: std::collections::BTreeMap::new(),
@@ -711,7 +791,9 @@ impl CompanionApp {
             niri_generation: Arc::new(AtomicU64::new(0)),
             office: office::Office::new(),
             office_art,
-            office_session_id: None,
+            office_project: None,
+            office_anchor: None,
+            office_dirty: true,
         }
     }
 
@@ -719,16 +801,20 @@ impl CompanionApp {
         if self.rx.try_recv().is_ok() {
             while self.rx.try_recv().is_ok() {}
             let state = read_state(&self.state_path);
-            self.office_session_id = None;
+            let mut next_sessions = state.sessions;
+            let has_modern_config = state.config.is_some();
+            retain_alive_sessions(&mut next_sessions, has_modern_config, is_pid_alive);
+            self.office_dirty = true;
+            self.sessions = next_sessions;
+            self.has_modern_config = has_modern_config;
             let clear_pending = self
                 .pending_preset_request
                 .as_ref()
-                .map(|pending| pending_preset_request_should_clear(&state.sessions, pending))
+                .map(|pending| pending_preset_request_should_clear(&self.sessions, pending))
                 .unwrap_or(false);
             if clear_pending {
                 self.pending_preset_request = None;
             }
-            self.sessions = state.sessions;
             self.known_projects = state.known_projects;
             let owned_config = config_for_owner(
                 &self.sessions,
@@ -755,7 +841,6 @@ impl CompanionApp {
             self.window_positions = next_window_positions;
             self.project_keys
                 .retain(|cwd, _| self.sessions.iter().any(|session| &session.cwd == cwd));
-            self.has_modern_config = state.config.is_some();
             let next_config = config_key(owned_config);
             let config_changed = self.applied_config != next_config;
             if config_changed {
@@ -772,9 +857,8 @@ impl CompanionApp {
             return config_changed;
         }
 
-        let has_modern = self.has_modern_config;
-        self.sessions
-            .retain(|s| s.pid.map(is_pid_alive).unwrap_or(!has_modern));
+        self.office_dirty |=
+            retain_alive_sessions(&mut self.sessions, self.has_modern_config, is_pid_alive);
         let clear_pending = self
             .pending_preset_request
             .as_ref()
@@ -795,12 +879,7 @@ impl CompanionApp {
     }
 
     fn project_key_for(&mut self, cwd: &str) -> String {
-        if let Some(key) = self.project_keys.get(cwd) {
-            return key.clone();
-        }
-        let key = canonical_project_key(cwd);
-        self.project_keys.insert(cwd.to_string(), key.clone());
-        key
+        cached_project_key(&mut self.project_keys, cwd)
     }
 }
 
@@ -892,17 +971,16 @@ impl eframe::App for CompanionApp {
                 preset_target.status = "unavailable".to_string();
             }
         }
-        if let Some(next_attention_key) = attention_key(&session) {
-            if self.last_attention_key.as_ref() != Some(&next_attention_key) {
-                if let Some(attention) = attention_type_for_status(&session.status) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(attention));
-                }
-                self.last_attention_key = Some(next_attention_key);
+        let office_mode = self.office_art.is_some() && self.gif_pack == "default";
+        if self.office_dirty || !office_mode {
+            let sources = if office_mode {
+                &self.sessions[..]
+            } else {
+                std::slice::from_ref(&session)
+            };
+            if let Some(attention) = attention_change(&mut self.attention_keys, sources) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(attention));
             }
-        } else if self.last_attention_key.take().is_some() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                egui::UserAttentionType::Reset,
-            ));
         }
 
         let selection_log_key = format!(
@@ -921,17 +999,36 @@ impl eframe::App for CompanionApp {
             ));
             self.last_logged_selection = Some(selection_log_key);
         }
-        let project_key = self.project_key_for(&session.cwd);
+        // Activity can switch the preset/attention target without moving the shared window.
+        let (anchor_id, project_key, anchor_rank) = if office_mode {
+            resolve_office_anchor(
+                &mut self.office_anchor,
+                &self.sessions,
+                self.owner_session_id.as_deref(),
+                |cwd| cached_project_key(&mut self.project_keys, cwd),
+            )
+        } else {
+            let anchor_id = self.sessions[selected_idx].session_id.clone();
+            let anchor_cwd = self.sessions[selected_idx].cwd.clone();
+            let project_key = self.project_key_for(&anchor_cwd);
+            (anchor_id, project_key, selected_idx)
+        };
         let saved_position = self.window_positions.get(&project_key).copied();
         let office_art = self
             .office_art
             .as_ref()
             .filter(|_| self.gif_pack == "default");
-        if office_art.is_some()
-            && self.office_session_id.as_deref() != Some(session.session_id.as_str())
-        {
-            self.office.update(&session);
-            self.office_session_id = Some(session.session_id.clone());
+        if office_mode && self.office_dirty {
+            if self
+                .office_project
+                .as_ref()
+                .is_some_and(|cwd| !self.sessions.iter().any(|s| &s.cwd == cwd))
+            {
+                self.office_project = None;
+            }
+            self.office
+                .update_sessions(&self.sessions, self.office_project.as_deref());
+            self.office_dirty = false;
         }
 
         let time_seconds = ctx.input(|input| input.time);
@@ -972,7 +1069,7 @@ impl eframe::App for CompanionApp {
         let ([win_w, win_h], cols, rows) =
             session_layout(office_art.is_some(), self.size, agent_frames.len());
         let geometry = WindowGeometryKey {
-            session_id: session.session_id.clone(),
+            session_id: anchor_id,
             project_key: project_key.clone(),
             position: self.position.clone(),
             custom_x: saved_position.map(|pos| pos.x.round() as i32),
@@ -1005,7 +1102,7 @@ impl eframe::App for CompanionApp {
                 stack_window_position(
                     place_window(&self.position, self.screen, [win_w, win_h]),
                     &self.position,
-                    selected_idx,
+                    anchor_rank,
                     self.screen,
                     [win_w, win_h],
                 )
@@ -1076,7 +1173,8 @@ impl eframe::App for CompanionApp {
                     office_view::render_office_session(
                         ui,
                         ctx,
-                        &session,
+                        &self.sessions,
+                        self.office_project.as_deref(),
                         &self.office,
                         art,
                         self.size,
@@ -1096,8 +1194,10 @@ impl eframe::App for CompanionApp {
             &self.known_projects,
             &preset_target,
             self.pending_preset_request.is_some(),
+            office_mode.then_some(&mut self.office_project),
         ) {
             match action {
+                CompanionMenuAction::OfficeChanged => self.office_dirty = true,
                 CompanionMenuAction::SelectProject(session_id) => {
                     if self.sessions.iter().any(|s| s.session_id == session_id) {
                         self.preset_target_cwd = self
@@ -1541,6 +1641,7 @@ fn render_companion_menu(
     known_projects: &[CompanionKnownProject],
     target: &SessionInfo,
     preset_pending: bool,
+    mut office_project: Option<&mut Option<String>>,
 ) -> Option<CompanionMenuAction> {
     let open = ctx.data(|d| {
         d.get_temp::<bool>(egui::Id::new(MENU_OPEN_KEY))
@@ -1650,6 +1751,13 @@ fn render_companion_menu(
                         .id_source("companion-controls-body")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            if let Some(project) = office_project.as_deref_mut() {
+                                let previous = project.clone();
+                                office_scope::picker(ui, sessions, project);
+                                if *project != previous {
+                                    selected = Some(CompanionMenuAction::OfficeChanged);
+                                }
+                            }
                             ui.label(egui::RichText::new("Preset target").strong());
                             let mut view = ctx
                                 .data(|d| d.get_temp::<u8>(egui::Id::new(MENU_SHOW_KNOWN_KEY)))
@@ -2052,6 +2160,7 @@ fn is_pid_alive(_pid: u32) -> bool {
 }
 
 mod office;
+mod office_scope;
 mod office_view;
 
 #[cfg(test)]
@@ -2248,7 +2357,8 @@ mod tests {
         ));
         let output = ctx.run(input, |ctx| {
             assert!(
-                super::render_companion_menu(ctx, &sessions, &[], &sessions[1], false).is_none()
+                super::render_companion_menu(ctx, &sessions, &[], &sessions[1], false, None)
+                    .is_none()
             );
         });
         let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
@@ -2835,6 +2945,34 @@ mod tests {
     }
 
     #[test]
+    fn office_attention_tracks_each_publisher_even_if_another_is_still_waiting() {
+        let mut a = session("a", "waiting-input", &["input"]);
+        let b = session("b", "waiting-input", &["input"]);
+        let mut previous = Vec::new();
+        let notify = Some(egui::UserAttentionType::Informational);
+        assert_eq!(super::attention_change(&mut previous, &[b.clone()]), notify);
+        assert_eq!(
+            super::attention_change(&mut previous, &[a.clone(), b.clone()]),
+            notify
+        );
+        assert_eq!(
+            super::attention_change(&mut previous, &[b.clone(), a.clone()]),
+            None
+        );
+        a.attention_seq += 1;
+        assert_eq!(
+            super::attention_change(&mut previous, &[a, b.clone()]),
+            notify
+        );
+        assert_eq!(super::attention_change(&mut previous, &[b]), None);
+        assert_eq!(
+            super::attention_change(&mut previous, &[]),
+            Some(egui::UserAttentionType::Reset)
+        );
+        assert_eq!(super::attention_change(&mut previous, &[]), None);
+    }
+
+    #[test]
     fn attention_key_changes_for_each_waiting_input_generation() {
         let mut waiting = session("waiting", "waiting-input", &["input"]);
         waiting.attention_seq = 1;
@@ -2931,6 +3069,23 @@ mod tests {
     }
 
     #[test]
+    fn office_global_load_groups_sources_without_losing_project_and_model() {
+        let mut a = session("a", "busy", &["fixer", "fixer"]);
+        a.active_agent_details = vec![agent_detail("first", "fixer", "model-A")];
+        let mut b = session("b", "busy", &["fixer"]);
+        b.active_agent_details = vec![agent_detail("second", "fixer", "model-B")];
+        let sessions = [a, b];
+        let mut office = Office::new();
+        office.update_sessions(&sessions, None);
+        let fixer = &office.residents()[6];
+        assert_eq!(fixer.source_indices.len(), 3);
+        let hover = seat_hover_text(&office, fixer, &sessions).unwrap();
+        for expected in ["/a", "×2", "model-A", "/b", "model-B"] {
+            assert!(hover.contains(expected), "{expected} absent in {hover}");
+        }
+    }
+
+    #[test]
     fn office_hover_shows_all_concurrent_details_or_known_agent_name() {
         let mut session = session(
             "s1",
@@ -2951,20 +3106,35 @@ mod tests {
         let council = &office.residents()[2];
         assert_eq!(council.agent.as_deref(), Some("council"));
         assert_eq!(
-            seat_hover_text(council, &session).as_deref(),
+            seat_hover_text(&office, council, std::slice::from_ref(&session)).as_deref(),
             Some("council\nModel: model-c1\n\ncouncillor-alpha\nModel: model-c2\nVariant: high")
         );
         assert_eq!(
-            seat_hover_text(&office.residents()[6], &session).as_deref(),
+            seat_hover_text(
+                &office,
+                &office.residents()[6],
+                std::slice::from_ref(&session)
+            )
+            .as_deref(),
             Some("fixer")
         );
         let guest = &office.visitors()[0];
         assert_eq!(guest.agent.as_deref(), Some("guest"));
-        assert_eq!(seat_hover_text(guest, &session).as_deref(), Some("guest"));
-        assert_eq!(seat_hover_text(&office.visitors()[1], &session), None);
+        assert_eq!(
+            seat_hover_text(&office, guest, std::slice::from_ref(&session)).as_deref(),
+            Some("guest")
+        );
+        assert_eq!(
+            seat_hover_text(
+                &office,
+                &office.visitors()[1],
+                std::slice::from_ref(&session)
+            ),
+            None
+        );
         session.active_agent_details.truncate(1);
         assert_eq!(
-            seat_hover_text(council, &session).as_deref(),
+            seat_hover_text(&office, council, std::slice::from_ref(&session)).as_deref(),
             Some("council\nModel: model-c1\n\ncouncillor-alpha")
         );
     }
@@ -3000,10 +3170,18 @@ mod tests {
         ];
         for (seat, (agent, model)) in office.visitors()[..3].iter().zip(expected) {
             assert_eq!(seat.agent.as_deref(), Some(agent));
-            let tooltip = seat_hover_text(seat, &second).expect("hover text for seated visitor");
+            let tooltip = seat_hover_text(&office, seat, std::slice::from_ref(&second))
+                .expect("hover text for seated visitor");
             assert!(tooltip.contains(model), "seat {agent} got {tooltip:?}");
         }
-        assert_eq!(seat_hover_text(&office.visitors()[3], &second), None);
+        assert_eq!(
+            seat_hover_text(
+                &office,
+                &office.visitors()[3],
+                std::slice::from_ref(&second)
+            ),
+            None
+        );
     }
 
     fn collect_shape(
@@ -3025,7 +3203,8 @@ mod tests {
 
     fn render_office_frame(
         ctx: &egui::Context,
-        session: &SessionInfo,
+        sessions: &[SessionInfo],
+        project: Option<&str>,
         office: &Office,
         art: &super::office::art::Art,
     ) -> (Vec<egui::TextureId>, Vec<String>) {
@@ -3039,7 +3218,7 @@ mod tests {
         let output = ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 super::office_view::render_office_session(
-                    ui, ctx, session, office, art, 120.0, 1.0, 0.3, 360.0, 288.0,
+                    ui, ctx, sessions, project, office, art, 120.0, 1.0, 0.3, 360.0, 288.0,
                 );
             });
         });
@@ -3049,6 +3228,48 @@ mod tests {
             collect_shape(&clipped.shape, &mut meshes, &mut texts);
         }
         (meshes, texts)
+    }
+
+    #[test]
+    fn office_project_view_filters_counts_but_preserves_external_waiting_requests() {
+        let ctx = egui::Context::default();
+        let art = super::office::art::Art::load(&ctx).unwrap();
+        let mut office = Office::new();
+        let mut sessions = [
+            session("alpha", "busy", &["fixer"]),
+            session("sibling", "busy", &["fixer"]),
+            session("beta", "waiting-input", &["fixer", "fixer"]),
+        ];
+        sessions[1].cwd = "/alpha".into();
+        for (project, badge) in [(None, "×4"), (Some("/alpha"), "×2"), (None, "×4")] {
+            office.update_sessions(&sessions, project);
+            let (_, texts) = render_office_frame(&ctx, &sessions, project, &office, &art);
+            assert!(texts.iter().any(|label| label == badge), "{texts:?}");
+            assert!(
+                texts
+                    .iter()
+                    .any(|label| label.contains("Needs input: beta · beta")),
+                "{texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn office_badge_tracks_task_count_even_above_the_last_animation_tier() {
+        let ctx = egui::Context::default();
+        let art = super::office::art::Art::load(&ctx).unwrap();
+        let mut office = Office::new();
+        for count in [2, 3, 4, 5, 1, 0] {
+            let s = session("same", "busy", &vec!["fixer"; count]);
+            office.update(&s);
+            let (_, texts) = render_office_frame(&ctx, &[s], None, &office, &art);
+            let badges: Vec<_> = texts.iter().filter(|text| text.starts_with('×')).collect();
+            if count > 1 {
+                assert_eq!(badges, [&format!("×{count}")]);
+            } else {
+                assert!(badges.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -3063,7 +3284,7 @@ mod tests {
             for &seat_index in &DRAW_ORDER {
                 let seat = &office.seats()[seat_index];
                 if seat.agent.is_some() {
-                    textures.push(art.sheets()[seat_index].frame(0.0, 1.0, false).texture_id);
+                    textures.push(art.sheets()[seat_index].frame(0.0, 1.0, 0).texture_id);
                 }
             }
             textures
@@ -3077,7 +3298,8 @@ mod tests {
         for s in sessions {
             let mut office = Office::new();
             office.update(&s);
-            let (meshes, texts) = render_office_frame(&ctx, &s, &office, &art);
+            let (meshes, texts) =
+                render_office_frame(&ctx, std::slice::from_ref(&s), None, &office, &art);
             assert_eq!(
                 meshes,
                 expected_textures(&office),
@@ -3103,5 +3325,216 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn retain_alive_sessions_prunes_dead_and_modern_missing_pids() {
+        let mut live = session("live", "idle", &[]);
+        live.pid = Some(1);
+        let mut dead = session("dead", "waiting-input", &["fixer"]);
+        dead.pid = Some(2);
+        let mut missing = session("missing", "busy", &[]);
+        missing.pid = None;
+
+        let mut modern = vec![live.clone(), dead.clone(), missing.clone()];
+        assert!(super::retain_alive_sessions(&mut modern, true, |pid| pid == 1));
+        assert_eq!(
+            modern
+                .iter()
+                .map(|s| s.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["live"]
+        );
+        assert!(!super::retain_alive_sessions(&mut modern, true, |pid| pid == 1));
+
+        let mut legacy = vec![live, dead, missing];
+        assert!(super::retain_alive_sessions(&mut legacy, false, |pid| pid == 1));
+        assert_eq!(
+            legacy
+                .iter()
+                .map(|s| s.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["live", "missing"]
+        );
+    }
+
+    #[test]
+    fn poll_reload_prunes_stale_sessions_before_returning() {
+        let dir = std::env::temp_dir().join(format!(
+            "companion-poll-prune-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("companion-state.json");
+
+        let mut live = session("live", "idle", &[]);
+        live.pid = Some(std::process::id());
+        let mut stale = session("stale", "waiting-input", &["fixer"]);
+        stale.pid = None;
+
+        let state = crate::state::CompanionState {
+            version: 1,
+            sessions: vec![live.clone(), stale],
+            known_projects: Vec::new(),
+            config: Some(CompanionConfigState {
+                enabled: true,
+                position: "bottom-right".to_string(),
+                size: "medium".to_string(),
+                gif_pack: "default".to_string(),
+                loop_style: "classic".to_string(),
+                speed: 1.0,
+            }),
+            window_positions: std::collections::BTreeMap::new(),
+            preset_requests: Vec::new(),
+        };
+        std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = super::CompanionApp {
+            state_path: state_path.clone(),
+            owner_session_id: Some("live".to_string()),
+            sessions: Vec::new(),
+            known_projects: Vec::new(),
+            gifs: super::Gifs::new(),
+            rx,
+            registered: false,
+            size: super::DEFAULT_SIZE,
+            gif_pack: "default".to_string(),
+            loop_style: "classic".to_string(),
+            speed: 1.0,
+            screen: [1440.0, 900.0],
+            position: "bottom-right".to_string(),
+            has_modern_config: false,
+            applied_config: None,
+            applied_geometry: None,
+            last_logged_selection: None,
+            window_positions: std::collections::BTreeMap::new(),
+            project_keys: std::collections::BTreeMap::new(),
+            drag_project_key: None,
+            menu_target_session_id: None,
+            preset_target_session_id: None,
+            preset_target_cwd: None,
+            menu_known_target_cwd: None,
+            attention_keys: Vec::new(),
+            preset_request_seq: 0,
+            position_write_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            pending_window_positions: std::collections::BTreeMap::new(),
+            pending_preset_request: None,
+            niri_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            office: Office::new(),
+            office_art: None,
+            office_project: None,
+            office_anchor: None,
+            office_dirty: false,
+        };
+
+        tx.send(()).unwrap();
+        let _ = app.poll();
+
+        assert_eq!(
+            app.sessions
+                .iter()
+                .map(|s| s.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["live"]
+        );
+        assert!(app.office_dirty);
+
+        // No-read poll also prunes sessions that turn stale.
+        app.office_dirty = false;
+        let mut stale_later = session("stale-later", "waiting-input", &[]);
+        stale_later.pid = None;
+        app.sessions.push(stale_later);
+        assert!(!app.poll());
+        assert_eq!(
+            app.sessions
+                .iter()
+                .map(|s| s.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["live"]
+        );
+        assert!(app.office_dirty);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn office_anchor_stays_latched_across_reorder_and_owner_exit() {
+        let mut latched = None;
+        let initial = vec![
+            session("other", "idle", &[]),
+            session("owner", "busy", &["fixer"]),
+        ];
+        let (id, key, rank) =
+            super::resolve_office_anchor(&mut latched, &initial, Some("owner"), str::to_string);
+        assert_eq!((id.as_str(), key.as_str(), rank), ("owner", "/owner", 1));
+
+        let applied = WindowGeometryKey {
+            session_id: id,
+            project_key: key,
+            position: "bottom-right".to_string(),
+            custom_x: None,
+            custom_y: None,
+            size_px: 120,
+            cols: 1,
+            rows: 1,
+            screen_w: 1440,
+            screen_h: 900,
+        };
+
+        // Reordering sessions must not change the latched anchor or stack rank.
+        let reordered = vec![
+            session("owner", "busy", &["fixer"]),
+            session("other", "idle", &[]),
+        ];
+        let (id, key, rank) =
+            super::resolve_office_anchor(&mut latched, &reordered, Some("owner"), |cwd| {
+                panic!("unexpected re-canonicalization for {cwd}")
+            });
+        assert_eq!((id.as_str(), key.as_str(), rank), ("owner", "/owner", 1));
+
+        // Owner exiting must not fall back to index 0 or snap WindowGeometryKey.
+        let after_exit = vec![session("other", "idle", &[])];
+        let (id, key, rank) =
+            super::resolve_office_anchor(&mut latched, &after_exit, Some("owner"), |cwd| {
+                panic!("unexpected re-canonicalization for {cwd}")
+            });
+        assert_eq!((id.as_str(), key.as_str(), rank), ("owner", "/owner", 1));
+        let next = WindowGeometryKey {
+            session_id: id,
+            project_key: key,
+            ..applied.clone()
+        };
+        assert!(!should_apply_geometry(false, Some(&applied), &next));
+
+        // When owner is absent on first frame, fallback index 0 is also latched permanently.
+        let mut fallback_latched = None;
+        let initial_no_owner = vec![
+            session("first", "idle", &[]),
+            session("second", "idle", &[]),
+        ];
+        let (id, key, rank) = super::resolve_office_anchor(
+            &mut fallback_latched,
+            &initial_no_owner,
+            Some("missing"),
+            str::to_string,
+        );
+        assert_eq!((id.as_str(), key.as_str(), rank), ("first", "/first", 0));
+
+        let owner_arrived = vec![
+            session("second", "idle", &[]),
+            session("missing", "busy", &[]),
+        ];
+        let (id, key, rank) = super::resolve_office_anchor(
+            &mut fallback_latched,
+            &owner_arrived,
+            Some("missing"),
+            |cwd| panic!("unexpected re-canonicalization for {cwd}"),
+        );
+        assert_eq!((id.as_str(), key.as_str(), rank), ("first", "/first", 0));
     }
 }

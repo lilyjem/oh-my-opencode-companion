@@ -7,46 +7,45 @@ pub(in crate::app) const DRAW_ORDER: [usize; SEAT_COUNT] = [3, 0, 2, 6, 1, 5, 4,
 
 pub(in crate::app) const BASE_SIZE: [u32; 2] = [900, 720];
 const SHEET_COLS: usize = 5;
-const SHEET_ROWS: usize = 2;
-const WORK_FRAME_MS: f64 = 150.0;
-const REST_FRAME_MS: f64 = 250.0;
+const VISITOR_ROWS: usize = 2;
+const RESIDENT_ROWS: usize = 5;
 const PING_PONG: [usize; 8] = [0, 1, 2, 3, 4, 3, 2, 1];
 
 const BASE_BYTES: &[u8] = include_bytes!("../../../animations/office/office-base.png");
 const SEATS: [SeatSpec<'static>; SEAT_COUNT] = [
     SeatSpec {
         name: "orchestrator",
-        draw_rect: [473, 95, 213, 212],
+        draw_rect: [447, 80, 278, 230],
         bytes: include_bytes!("../../../animations/office/sheets/role_orchestrator.png"),
     },
     SeatSpec {
         name: "observer",
-        draw_rect: [305, 258, 91, 91],
+        draw_rect: [295, 258, 119, 99],
         bytes: include_bytes!("../../../animations/office/sheets/role_observer.png"),
     },
     SeatSpec {
         name: "council",
-        draw_rect: [380, 201, 97, 121],
+        draw_rect: [355, 201, 122, 122],
         bytes: include_bytes!("../../../animations/office/sheets/role_council.png"),
     },
     SeatSpec {
         name: "oracle",
-        draw_rect: [383, 172, 103, 94],
+        draw_rect: [370, 167, 137, 106],
         bytes: include_bytes!("../../../animations/office/sheets/role_oracle.png"),
     },
     SeatSpec {
         name: "designer",
-        draw_rect: [512, 344, 120, 103],
+        draw_rect: [493, 344, 159, 114],
         bytes: include_bytes!("../../../animations/office/sheets/role_designer.png"),
     },
     SeatSpec {
         name: "explorer",
-        draw_rect: [576, 298, 149, 113],
+        draw_rect: [552, 292, 182, 119],
         bytes: include_bytes!("../../../animations/office/sheets/role_explorer.png"),
     },
     SeatSpec {
         name: "fixer",
-        draw_rect: [607, 265, 128, 112],
+        draw_rect: [595, 262, 151, 115],
         bytes: include_bytes!("../../../animations/office/sheets/role_fixer.png"),
     },
     SeatSpec {
@@ -80,6 +79,7 @@ struct SeatSpec<'a> {
 pub(in crate::app) struct SeatArt {
     texture: TextureHandle,
     draw_rect: [u32; 4],
+    rows: usize,
 }
 
 impl SeatArt {
@@ -91,11 +91,16 @@ impl SeatArt {
         &self,
         time_seconds: f64,
         speed: f32,
-        active: bool,
+        task_count: usize,
     ) -> AnimationFrame {
+        let row = frame_row(task_count, self.rows);
         AnimationFrame {
             texture_id: self.texture.id(),
-            uv: frame_uv(frame_column(time_seconds, speed, active), active),
+            uv: frame_uv(
+                frame_column(time_seconds, speed, task_count),
+                row,
+                self.rows,
+            ),
         }
     }
 }
@@ -144,20 +149,20 @@ impl Art {
                     ))
                 })
                 .ok()?;
-            if !is_sheet_grid_valid(image.size) {
+            let Some(rows) = infer_sheet_rows(image.size, spec.draw_rect) else {
                 crate::log::debug(format!(
-                    "office sheet size invalid name={} size={:?}",
-                    spec.name, image.size
+                    "office sheet size invalid name={} size={:?} rect={:?}",
+                    spec.name, image.size, spec.draw_rect
                 ));
                 return None;
-            }
-            decoded.push((spec.name, spec.draw_rect, image));
+            };
+            decoded.push((spec.name, spec.draw_rect, rows, image));
         }
 
         let base = ctx.load_texture("office-base", base_image, TextureOptions::LINEAR);
         let sheets: [SeatArt; SEAT_COUNT] = decoded
             .into_iter()
-            .map(|(name, draw_rect, image)| SeatArt {
+            .map(|(name, draw_rect, rows, image)| SeatArt {
                 texture: ctx.load_texture(
                     format!("office-sheet-{name}"),
                     image,
@@ -165,6 +170,7 @@ impl Art {
                     TextureOptions::NEAREST,
                 ),
                 draw_rect,
+                rows,
             })
             .collect::<Vec<_>>()
             .try_into()
@@ -186,21 +192,41 @@ impl Art {
     }
 }
 
-fn frame_column(time_seconds: f64, speed: f32, active: bool) -> usize {
+fn frame_ms(task_count: usize) -> f64 {
+    match task_count {
+        0 => 250.0,
+        1 => 150.0,
+        2 => 120.0,
+        3 => 95.0,
+        _ => 75.0,
+    }
+}
+
+fn frame_row(task_count: usize, rows: usize) -> usize {
+    match task_count {
+        0 => 1,
+        1 => 0,
+        2 if rows == RESIDENT_ROWS => 2,
+        3 if rows == RESIDENT_ROWS => 3,
+        _ if rows == RESIDENT_ROWS => 4,
+        _ => 0,
+    }
+}
+
+fn frame_column(time_seconds: f64, speed: f32, task_count: usize) -> usize {
     if !time_seconds.is_finite() || time_seconds <= 0.0 {
         return 0;
     }
-    let frame_ms = if active { WORK_FRAME_MS } else { REST_FRAME_MS };
     let speed = f64::from(crate::gifs::normalized_speed(speed));
-    let tick = (time_seconds * 1000.0 * speed / frame_ms).floor() as usize;
+    let tick = (time_seconds * 1000.0 * speed / frame_ms(task_count)).floor() as usize;
     PING_PONG[tick % PING_PONG.len()]
 }
 
-fn frame_uv(col: usize, active: bool) -> Rect {
+fn frame_uv(col: usize, row: usize, rows: usize) -> Rect {
     let col = col.min(SHEET_COLS - 1);
-    let row = if active { 0 } else { 1 };
+    let row = row.min(rows - 1);
     let w = 1.0 / SHEET_COLS as f32;
-    let h = 1.0 / SHEET_ROWS as f32;
+    let h = 1.0 / rows as f32;
     Rect::from_min_max(
         pos2(col as f32 * w, row as f32 * h),
         pos2((col + 1) as f32 * w, (row + 1) as f32 * h),
@@ -244,9 +270,21 @@ fn is_base_aspect_valid(size: [usize; 2]) -> bool {
     w > 0 && h > 0 && w.checked_mul(BASE_SIZE[1] as usize) == h.checked_mul(BASE_SIZE[0] as usize)
 }
 
-fn is_sheet_grid_valid(size: [usize; 2]) -> bool {
+fn infer_sheet_rows(size: [usize; 2], draw_rect: [u32; 4]) -> Option<usize> {
     let [w, h] = size;
-    w >= SHEET_COLS && h >= SHEET_ROWS && w % SHEET_COLS == 0 && h % SHEET_ROWS == 0
+    let [_, _, cell_w, cell_h] = draw_rect;
+    let cell_w = cell_w as usize;
+    let cell_h = cell_h as usize;
+    if cell_w == 0 || cell_h == 0 || w != cell_w.checked_mul(SHEET_COLS)? {
+        return None;
+    }
+    if h == cell_h.checked_mul(VISITOR_ROWS)? {
+        Some(VISITOR_ROWS)
+    } else if h == cell_h.checked_mul(RESIDENT_ROWS)? {
+        Some(RESIDENT_ROWS)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -258,8 +296,9 @@ mod tests {
 
     use super::super::{RESIDENT_AGENTS, RESIDENT_COUNT};
     use super::{
-        decode_png, fit_canvas, frame_column, frame_uv, rect_in_bounds, seat_rect, Art, SeatSpec,
-        BASE_BYTES, BASE_SIZE, DRAW_ORDER, SEATS, SEAT_COUNT, SHEET_COLS, SHEET_ROWS,
+        decode_png, fit_canvas, frame_column, frame_ms, frame_row, frame_uv, infer_sheet_rows,
+        rect_in_bounds, seat_rect, Art, SeatSpec, BASE_BYTES, BASE_SIZE, DRAW_ORDER, RESIDENT_ROWS,
+        SEATS, SEAT_COUNT, VISITOR_ROWS,
     };
 
     fn encode_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
@@ -279,56 +318,86 @@ mod tests {
     }
 
     #[test]
-    fn frame_column_uses_work_and_rest_cadence_with_ping_pong_wrap() {
+    fn frame_column_uses_busyness_cadence_with_ping_pong_wrap() {
         let expected = [0, 1, 2, 3, 4, 3, 2, 1, 0, 1];
-        for (tick, col) in expected.iter().enumerate() {
-            let work_time = (tick as f64 * 150.0) / 1000.0;
-            let rest_time = (tick as f64 * 250.0) / 1000.0;
-            assert_eq!(frame_column(work_time, 1.0, true), *col, "work tick {tick}");
+        for (task_count, ms) in [
+            (0, 250.0),
+            (1, 150.0),
+            (2, 120.0),
+            (3, 95.0),
+            (4, 75.0),
+            (5, 75.0),
+        ] {
+            assert_eq!(frame_ms(task_count), ms, "cadence for {task_count}");
+            for (tick, col) in expected.iter().enumerate() {
+                let time = (tick as f64 * ms) / 1000.0;
+                assert_eq!(
+                    frame_column(time, 1.0, task_count),
+                    *col,
+                    "tasks={task_count} tick={tick}"
+                );
+            }
             assert_eq!(
-                frame_column(rest_time, 1.0, false),
-                *col,
-                "rest tick {tick}"
+                frame_column((ms - 1.0) / 1000.0, 1.0, task_count),
+                0,
+                "just before boundary for tasks={task_count}"
             );
         }
-        assert_eq!(frame_column(-1.0, 1.0, true), 0);
-        assert_eq!(frame_column(f64::NAN, 1.0, false), 0);
-        assert_eq!(frame_column(f64::INFINITY, 1.0, true), 0);
-        assert_eq!(frame_column(0.149, 1.0, true), 0);
-        assert_eq!(frame_column(0.249, 1.0, false), 0);
+        assert_eq!(frame_column(-1.0, 1.0, 1), 0);
+        assert_eq!(frame_column(f64::NAN, 1.0, 0), 0);
+        assert_eq!(frame_column(f64::INFINITY, 1.0, 4), 0);
     }
 
     #[test]
     fn frame_column_respects_normalized_speed() {
-        assert_eq!(frame_column(0.075, 2.0, true), 1);
-        assert_eq!(frame_column(0.300, 0.5, true), 1);
-        assert_eq!(frame_column(0.500, 0.5, false), 1);
+        assert_eq!(frame_column(0.075, 2.0, 1), 1);
+        assert_eq!(frame_column(0.300, 0.5, 1), 1);
+        assert_eq!(frame_column(0.500, 0.5, 0), 1);
+        assert_eq!(frame_column(0.060, 2.0, 2), 1);
+        assert_eq!(frame_column(0.190, 0.5, 3), 1);
         // Speed is clamped to [0.25, 4.0] via gifs::normalized_speed.
-        assert_eq!(frame_column(0.0375, 99.0, true), 1);
-        assert_eq!(frame_column(0.600, 0.01, true), 1);
+        assert_eq!(frame_column(0.0375, 99.0, 1), 1);
+        assert_eq!(frame_column(0.600, 0.01, 1), 1);
     }
 
     #[test]
-    fn frame_uv_maps_five_columns_and_two_rows() {
-        let work_first = frame_uv(0, true);
+    fn frame_row_and_uv_cover_five_row_residents_and_two_row_visitors() {
+        assert_eq!(
+            (0..=5)
+                .map(|n| frame_row(n, RESIDENT_ROWS))
+                .collect::<Vec<_>>(),
+            vec![1, 0, 2, 3, 4, 4]
+        );
+        assert_eq!(
+            (0..=5)
+                .map(|n| frame_row(n, VISITOR_ROWS))
+                .collect::<Vec<_>>(),
+            vec![1, 0, 0, 0, 0, 0]
+        );
+
+        let work_first = frame_uv(0, 0, VISITOR_ROWS);
         assert_eq!(
             work_first,
             Rect::from_min_max(pos2(0.0, 0.0), pos2(0.2, 0.5))
         );
-
-        let work_last = frame_uv(4, true);
+        let work_last = frame_uv(4, 0, VISITOR_ROWS);
         assert_eq!(
             work_last,
             Rect::from_min_max(pos2(0.8, 0.0), pos2(1.0, 0.5))
         );
-
-        let rest_mid = frame_uv(2, false);
+        let rest_mid = frame_uv(2, 1, VISITOR_ROWS);
         assert!((rest_mid.min.x - 0.4).abs() < 1e-6);
         assert!((rest_mid.max.x - 0.6).abs() < 1e-6);
         assert_eq!(rest_mid.min.y, 0.5);
         assert_eq!(rest_mid.max.y, 1.0);
+        assert_eq!(frame_uv(9, 7, VISITOR_ROWS), frame_uv(4, 1, VISITOR_ROWS));
 
-        assert_eq!(frame_uv(9, true), work_last);
+        let overloaded = frame_uv(3, 4, RESIDENT_ROWS);
+        assert!((overloaded.min.x - 0.6).abs() < 1e-6);
+        assert!((overloaded.max.x - 0.8).abs() < 1e-6);
+        assert!((overloaded.min.y - 0.8).abs() < 1e-6);
+        assert!((overloaded.max.y - 1.0).abs() < 1e-6);
+        assert_eq!(frame_uv(9, 9, RESIDENT_ROWS), frame_uv(4, 4, RESIDENT_ROWS));
     }
 
     #[test]
@@ -379,14 +448,26 @@ mod tests {
     }
 
     #[test]
-    fn art_load_from_caches_textures_and_rejects_invalid_inputs() {
+    fn infer_sheet_rows_accepts_only_exact_5x2_or_5x5() {
+        assert_eq!(infer_sheet_rows([50, 20], [0, 0, 10, 10]), Some(2));
+        assert_eq!(infer_sheet_rows([50, 50], [0, 0, 10, 10]), Some(5));
+        assert_eq!(infer_sheet_rows([50, 30], [0, 0, 10, 10]), None);
+        assert_eq!(infer_sheet_rows([50, 40], [0, 0, 10, 10]), None);
+        assert_eq!(infer_sheet_rows([40, 20], [0, 0, 10, 10]), None);
+        assert_eq!(infer_sheet_rows([50, 20], [0, 0, 0, 10]), None);
+        assert_eq!(infer_sheet_rows([50, 20], [0, 0, 10, 0]), None);
+    }
+
+    #[test]
+    fn art_load_from_caches_textures_infers_rows_and_rejects_invalid_inputs() {
         let ctx = Context::default();
         let base_png = encode_png(10, 8, [5, 10, 15, 255]);
-        let sheet_png = encode_png(10, 4, [200, 100, 50, 128]);
+        let sheet_2 = encode_png(80, 32, [200, 100, 50, 128]);
+        let sheet_5 = encode_png(80, 80, [200, 100, 50, 128]);
         let specs: [SeatSpec<'_>; SEAT_COUNT] = std::array::from_fn(|i| SeatSpec {
             name: "seat",
             draw_rect: [i as u32 * 20, 10, 16, 16],
-            bytes: &sheet_png,
+            bytes: if i == 0 { &sheet_5 } else { &sheet_2 },
         });
 
         let art = Art::load_from(&ctx, &base_png, &specs).expect("load valid in-memory png art");
@@ -395,16 +476,38 @@ mod tests {
         let first_id = art.base_texture_id();
         assert_eq!(art.base_texture_id(), first_id);
 
-        let sheet = &art.sheets()[0];
+        let resident_5 = &art.sheets()[0];
         assert_eq!(
-            sheet.rect(canvas),
+            resident_5.rect(canvas),
             Rect::from_min_size(pos2(0.0, 5.0), vec2(8.0, 8.0))
         );
-        let work_frame = sheet.frame(0.150, 1.0, true);
-        let rest_frame = sheet.frame(0.250, 1.0, false);
-        assert_eq!(work_frame.texture_id, rest_frame.texture_id);
-        assert_eq!(work_frame.uv, frame_uv(1, true));
-        assert_eq!(rest_frame.uv, frame_uv(1, false));
+        let rest_5 = resident_5.frame(0.250, 1.0, 0);
+        let normal_5 = resident_5.frame(0.150, 1.0, 1);
+        let double_5 = resident_5.frame(0.120, 1.0, 2);
+        let triple_5 = resident_5.frame(0.095, 1.0, 3);
+        let over_5 = resident_5.frame(0.075, 1.0, 4);
+        let clamped_5 = resident_5.frame(0.075, 1.0, 5);
+        assert_eq!(rest_5.texture_id, normal_5.texture_id);
+        assert_eq!(rest_5.uv, frame_uv(1, 1, RESIDENT_ROWS));
+        assert_eq!(normal_5.uv, frame_uv(1, 0, RESIDENT_ROWS));
+        assert_eq!(double_5.uv, frame_uv(1, 2, RESIDENT_ROWS));
+        assert_eq!(triple_5.uv, frame_uv(1, 3, RESIDENT_ROWS));
+        assert_eq!(over_5.uv, frame_uv(1, 4, RESIDENT_ROWS));
+        assert_eq!(clamped_5.uv, over_5.uv);
+
+        let visitor_2 = &art.sheets()[7];
+        assert_eq!(
+            visitor_2.frame(0.250, 1.0, 0).uv,
+            frame_uv(1, 1, VISITOR_ROWS)
+        );
+        assert_eq!(
+            visitor_2.frame(0.150, 1.0, 1).uv,
+            frame_uv(1, 0, VISITOR_ROWS)
+        );
+        assert_eq!(
+            visitor_2.frame(0.075, 1.0, 5).uv,
+            frame_uv(1, 0, VISITOR_ROWS)
+        );
 
         let bad_base = encode_png(10, 10, [0, 0, 0, 255]);
         assert!(Art::load_from(&ctx, &bad_base, &specs).is_none());
@@ -412,16 +515,16 @@ mod tests {
         let mut bad_rect_specs: [SeatSpec<'_>; SEAT_COUNT] = std::array::from_fn(|i| SeatSpec {
             name: "seat",
             draw_rect: [i as u32 * 20, 10, 16, 16],
-            bytes: &sheet_png,
+            bytes: &sheet_2,
         });
         bad_rect_specs[0].draw_rect = [890, 0, 20, 20];
         assert!(Art::load_from(&ctx, &base_png, &bad_rect_specs).is_none());
 
-        let bad_sheet = encode_png(6, 4, [0, 0, 0, 255]);
+        let bad_sheet = encode_png(80, 48, [0, 0, 0, 255]);
         let mut bad_sheet_specs: [SeatSpec<'_>; SEAT_COUNT] = std::array::from_fn(|i| SeatSpec {
             name: "seat",
             draw_rect: [i as u32 * 20, 10, 16, 16],
-            bytes: &sheet_png,
+            bytes: &sheet_2,
         });
         bad_sheet_specs[0].bytes = &bad_sheet;
         assert!(Art::load_from(&ctx, &base_png, &bad_sheet_specs).is_none());
@@ -449,7 +552,7 @@ mod tests {
             .expect("decode embedded office-base.png");
         assert_eq!([base.width(), base.height()], BASE_SIZE);
 
-        for seat in &SEATS {
+        for (index, seat) in SEATS.iter().enumerate() {
             assert!(
                 rect_in_bounds(seat.draw_rect),
                 "seat {} rect out of bounds: {:?}",
@@ -465,12 +568,20 @@ mod tests {
             );
             let rgba = sheet.to_rgba8();
             let [_, _, cell_w, cell_h] = seat.draw_rect;
-            assert_eq!(
-                [rgba.width(), rgba.height()],
-                [cell_w * SHEET_COLS as u32, cell_h * SHEET_ROWS as u32],
-                "sheet {} dimensions must equal cell * 5x2",
-                seat.name
-            );
+            let rows = infer_sheet_rows(
+                [rgba.width() as usize, rgba.height() as usize],
+                seat.draw_rect,
+            )
+            .unwrap_or_else(|| {
+                panic!(
+                    "sheet {} dimensions {}x{} must equal cell {}x{} * 5x2 or 5x5",
+                    seat.name,
+                    rgba.width(),
+                    rgba.height(),
+                    cell_w,
+                    cell_h
+                )
+            });
 
             let has_transparent = rgba.pixels().any(|p| p[3] == 0);
             let has_visible = rgba.pixels().any(|p| p[3] > 0);
@@ -482,13 +593,26 @@ mod tests {
 
             let row_bytes = rgba.width() as usize * cell_h as usize * 4;
             let raw = rgba.as_raw();
-            let work_row = &raw[..row_bytes];
-            let rest_row = &raw[row_bytes..row_bytes * 2];
-            assert_ne!(
-                work_row, rest_row,
-                "sheet {} work and rest rows must be distinct",
-                seat.name
-            );
+            let expected = if index < super::super::RESIDENT_COUNT {
+                5
+            } else {
+                2
+            };
+            assert_eq!(rows, expected, "wrong workload tiers for {}", seat.name);
+            for (row, pixels) in raw.chunks_exact(row_bytes).enumerate() {
+                assert!(
+                    pixels.chunks_exact(4).any(|p| p[3] != 0),
+                    "empty {} row {row}",
+                    seat.name
+                );
+                assert!(
+                    !raw[..row * row_bytes]
+                        .chunks_exact(row_bytes)
+                        .any(|earlier| earlier == pixels),
+                    "repeat of an earlier pose in {} row {row}",
+                    seat.name
+                );
+            }
         }
     }
 
@@ -508,8 +632,8 @@ mod tests {
                 seat.name
             );
             assert_ne!(
-                loaded.frame(0.0, 1.0, true).uv,
-                loaded.frame(0.0, 1.0, false).uv,
+                loaded.frame(0.0, 1.0, 1).uv,
+                loaded.frame(0.0, 1.0, 0).uv,
                 "work/rest UV mismatch for {}",
                 seat.name
             );
