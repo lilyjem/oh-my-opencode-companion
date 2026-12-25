@@ -2962,6 +2962,11 @@ mod tests {
         assert_eq!(guest.agent.as_deref(), Some("guest"));
         assert_eq!(seat_hover_text(guest, &session).as_deref(), Some("guest"));
         assert_eq!(seat_hover_text(&office.visitors()[1], &session), None);
+        session.active_agent_details.truncate(1);
+        assert_eq!(
+            seat_hover_text(council, &session).as_deref(),
+            Some("council\nModel: model-c1\n\ncouncillor-alpha")
+        );
     }
 
     #[test]

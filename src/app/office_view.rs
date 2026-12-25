@@ -53,8 +53,11 @@ pub(super) fn seat_hover_text(seat: &Seat, session: &SessionInfo) -> Option<Stri
     let details: Vec<String> = seat
         .source_indices
         .iter()
-        .filter_map(|source_index| matching_detail(session, *source_index))
-        .map(agent_detail_tooltip)
+        .filter_map(|&index| {
+            matching_detail(session, index)
+                .map(agent_detail_tooltip)
+                .or_else(|| session.active_agents.get(index).cloned())
+        })
         .collect();
     if details.is_empty() {
         seat.agent.clone()
