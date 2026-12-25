@@ -301,7 +301,9 @@ fn record_visitor_departures(
             // Match seated count directly so dropping an unseated duplicate overflow never reports.
             let matching_seats: Vec<usize> = (RESIDENT_COUNT..SEAT_COUNT)
                 .rev()
-                .filter(|&seat| seats[seat].visitor_key() == Some(&target))
+                .filter(|&seat| {
+                    seats[seat].is_active() && seats[seat].visitor_key() == Some(&target)
+                })
                 .collect();
             let departing = matching_seats.len().saturating_sub(next_count);
             for seat in matching_seats.into_iter().take(departing) {
@@ -318,6 +320,9 @@ fn record_visitor_departures(
     let mut remaining_next: Vec<&VisitorKey> = next_keys.iter().collect();
     let mut unmatched = Vec::new();
     for (offset, seat) in seats[RESIDENT_COUNT..].iter().enumerate() {
+        if !seat.is_active() {
+            continue;
+        }
         let Some(key) = seat.visitor_key() else {
             continue;
         };
@@ -1337,5 +1342,118 @@ mod tests {
         assert_eq!(office.visitors()[0].agent, None);
         assert!(office.visitors()[1].is_active());
         assert!(office.visitors()[2].is_active());
+    }
+
+    #[test]
+    fn report_trip_no_detail_and_duplicate_id_two_to_one_to_zero_skip_reserved_seat() {
+        let seat7 = RESIDENT_COUNT;
+        let seat8 = RESIDENT_COUNT + 1;
+
+        for (label, two, one, zero) in [
+            (
+                "no-detail",
+                vec![session("s1", "/proj-a", Some(1), &["acp", "acp"], vec![])],
+                vec![session("s1", "/proj-a", Some(1), &["acp"], vec![])],
+                vec![session("s1", "/proj-a", Some(1), &[], vec![])],
+            ),
+            (
+                "duplicate-id",
+                vec![session(
+                    "s1",
+                    "/proj-a",
+                    Some(1),
+                    &["acp", "acp"],
+                    vec![detail("dup", "acp"), detail("dup", "acp")],
+                )],
+                vec![session(
+                    "s1",
+                    "/proj-a",
+                    Some(1),
+                    &["acp"],
+                    vec![detail("dup", "acp")],
+                )],
+                vec![session("s1", "/proj-a", Some(1), &[], vec![])],
+            ),
+        ] {
+            let mut office = Office::new();
+            office.update_sessions(&two, None);
+            assert!(office.visitors()[0].is_active(), "{label}: seat 7 active");
+            assert!(office.visitors()[1].is_active(), "{label}: seat 8 active");
+
+            // 2 -> 1: seat 8 departs and stays reserved (inactive with visitor_key retained).
+            office.update_sessions(&one, None);
+            assert_eq!(
+                office
+                    .reports
+                    .queue()
+                    .iter()
+                    .map(|p| p.seat)
+                    .collect::<Vec<_>>(),
+                vec![seat8],
+                "{label}: first departure queues seat 8"
+            );
+            assert!(
+                office.visitors()[0].is_active(),
+                "{label}: seat 7 stays active"
+            );
+            assert!(!office.visitors()[1].is_active(), "{label}: seat 8 cleared");
+            assert!(office.reports.reserved(seat8), "{label}: seat 8 reserved");
+
+            // Start seat 8 in-flight, then 1 -> 0: only seat 7 must queue (no phantom seat 8 repeat).
+            assert!(!office.advance_reports(0.0, 1.0), "{label}: start seat 8");
+            assert_eq!(
+                office.report_time(seat8),
+                Some(0.0),
+                "{label}: seat 8 in-flight"
+            );
+            office.update_sessions(&zero, None);
+            assert_eq!(
+                office
+                    .reports
+                    .queue()
+                    .iter()
+                    .map(|p| p.seat)
+                    .collect::<Vec<_>>(),
+                vec![seat7],
+                "{label}: second departure queues seat 7 only"
+            );
+
+            // At t=5.0 seat 8 finishes and releases; seat 7 starts at 0.0.
+            assert!(office.advance_reports(5.0, 1.0), "{label}: seat 8 releases");
+            assert!(
+                !office.reports.reserved(seat8),
+                "{label}: seat 8 unreserved"
+            );
+            assert_eq!(office.report_time(seat8), None, "{label}: seat 8 finished");
+            assert_eq!(
+                office.report_time(seat7),
+                Some(0.0),
+                "{label}: seat 7 starts"
+            );
+            assert!(
+                office.reports.queue().is_empty(),
+                "{label}: no extra queued trip"
+            );
+            office.reseat(&zero, None);
+            assert_eq!(office.visitors()[1].agent, None, "{label}: seat 8 freed");
+
+            // At t=10.0 seat 7 finishes and releases with no repeat.
+            assert!(
+                office.advance_reports(10.0, 1.0),
+                "{label}: seat 7 releases"
+            );
+            assert_eq!(office.report_time(seat7), None, "{label}: seat 7 finished");
+            assert!(
+                !office.reports.reserved(seat7),
+                "{label}: seat 7 unreserved"
+            );
+            assert!(office.reports.queue().is_empty(), "{label}: queue empty");
+            office.reseat(&zero, None);
+            assert_eq!(office.visitors()[0].agent, None, "{label}: seat 7 freed");
+            assert!(
+                !office.advance_reports(11.0, 1.0),
+                "{label}: no second release"
+            );
+        }
     }
 }
