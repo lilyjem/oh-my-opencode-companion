@@ -2,6 +2,8 @@ use std::collections::HashMap;
 
 use crate::state::{CompanionAgentDetail, SessionInfo};
 
+pub(super) mod art;
+
 pub(super) const RESIDENT_COUNT: usize = 7;
 pub(super) const VISITOR_COUNT: usize = 4;
 const SEAT_COUNT: usize = RESIDENT_COUNT + VISITOR_COUNT;
