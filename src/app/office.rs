@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use crate::state::{CompanionAgentDetail, SessionInfo};
 
 pub(super) mod art;
+pub(super) mod reports;
 
 pub(super) const RESIDENT_COUNT: usize = 7;
 pub(super) const VISITOR_COUNT: usize = 4;
@@ -19,17 +20,17 @@ pub(super) const RESIDENT_AGENTS: [&str; RESIDENT_COUNT] = [
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum VisitorIdentity {
+pub(super) enum VisitorIdentity {
     Detail(String),
     Occurrence(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct VisitorKey {
-    publisher_session_id: String,
-    publisher_cwd: String,
-    agent: String,
-    identity: VisitorIdentity,
+pub(super) struct VisitorKey {
+    pub(super) publisher_session_id: String,
+    pub(super) publisher_cwd: String,
+    pub(super) agent: String,
+    pub(super) identity: VisitorIdentity,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,12 +60,17 @@ impl Seat {
     pub(super) fn is_active(&self) -> bool {
         !self.source_indices.is_empty()
     }
+
+    pub(super) fn visitor_key(&self) -> Option<&VisitorKey> {
+        self.visitor_key.as_ref()
+    }
 }
 
 pub(super) struct Office {
     seats: [Seat; SEAT_COUNT],
     sources: Vec<(usize, usize)>,
     overflow: usize,
+    reports: reports::Reports,
 }
 
 impl Default for Office {
@@ -79,7 +85,7 @@ struct IncomingVisitor {
     key: VisitorKey,
 }
 
-fn resident_seat_index(agent: &str) -> Option<usize> {
+pub(super) fn resident_seat_index(agent: &str) -> Option<usize> {
     let normalized = if agent == "councillor" || agent.starts_with("councillor-") {
         "council"
     } else {
@@ -101,7 +107,7 @@ pub(super) fn matching_detail(
         .filter(|detail| detail.agent == *agent)
 }
 
-fn visitor_key(
+pub(super) fn visitor_key(
     session: &SessionInfo,
     source_index: usize,
     agent: &str,
@@ -137,10 +143,14 @@ impl Office {
             }),
             sources: Vec::new(),
             overflow: 0,
+            reports: reports::Reports::default(),
         }
     }
 
     pub(super) fn update_sessions(&mut self, sessions: &[SessionInfo], project: Option<&str>) {
+        // Observe departures against the previous seating before reseating visitors.
+        self.reports.observe(sessions, project, &self.seats);
+
         for seat in &mut self.seats[..RESIDENT_COUNT] {
             seat.source_indices.clear();
         }
