@@ -25,6 +25,15 @@ Only tasks published by the plugin count; the office does not infer hidden
 orchestrator activity. Guest agents, including ACP, occupy up to four
 separate seats. The title shows the number of additional guests.
 
+When a task leaves a live project's active list, its character takes a folder
+to the orchestrator and returns to the desk. The trip takes about five seconds
+at normal speed. Work continues during the animation. Guests keep their seats
+until they return, and several departures from one desk can share a trip.
+
+A handoff is **not a success notification**. Paused, canceled or omitted
+tasks can look like finished tasks, and very short tasks can go unseen between
+updates. Switching projects clears the animation queue.
+
 Waiting-input alerts include sessions outside the filter. Hover over the
 highlighted title strip to see all waiting projects and session IDs.
 
