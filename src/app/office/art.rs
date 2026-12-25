@@ -272,16 +272,19 @@ impl ReportArt {
         })
     }
 
-    fn frame(
-        &self,
-        seat: usize,
-        elapsed: f64,
-        canvas: Rect,
-    ) -> Option<(AnimationFrame, Rect, usize)> {
+    fn frame_index(&self, elapsed: f64) -> Option<usize> {
         if !elapsed.is_finite() || elapsed < 0.0 {
             return None;
         }
-        let idx = (elapsed * self.fps as f64).floor() as usize;
+        Some((elapsed * self.fps as f64).floor() as usize)
+    }
+
+    fn frame_at(
+        &self,
+        seat: usize,
+        idx: usize,
+        canvas: Rect,
+    ) -> Option<(AnimationFrame, Rect, usize)> {
         let entry = if seat == 0 {
             self.lead.get(idx)?
         } else {
@@ -302,6 +305,15 @@ impl ReportArt {
             seat_rect(entry.dst, canvas),
             entry.depth,
         ))
+    }
+
+    fn frame(
+        &self,
+        seat: usize,
+        elapsed: f64,
+        canvas: Rect,
+    ) -> Option<(AnimationFrame, Rect, usize)> {
+        self.frame_at(seat, self.frame_index(elapsed)?, canvas)
     }
 }
 
@@ -424,6 +436,19 @@ impl Art {
 
     pub(in crate::app) fn has_reports(&self) -> bool {
         self.reports.is_some()
+    }
+
+    pub(in crate::app) fn report_frame_index(&self, elapsed: f64) -> Option<usize> {
+        self.reports.as_ref()?.frame_index(elapsed)
+    }
+
+    pub(in crate::app) fn report_frame_at(
+        &self,
+        seat: usize,
+        frame_index: usize,
+        canvas: Rect,
+    ) -> Option<(AnimationFrame, Rect, usize)> {
+        self.reports.as_ref()?.frame_at(seat, frame_index, canvas)
     }
 
     pub(in crate::app) fn report_frame(

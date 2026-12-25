@@ -125,14 +125,16 @@ pub(super) fn render_office_session(
         );
 
         // DRAW_ORDER is camera depth; seat order still indexes sheets and anchors.
+        // Derive the handover lead frame from the same integer seat frame to avoid float drift.
         let reporter = (1..SEAT_COUNT).find_map(|seat_index| {
             let elapsed = office.report_time(seat_index)?;
-            let frame = art.report_frame(seat_index, elapsed, canvas)?;
-            Some((seat_index, elapsed, frame))
+            let seat_frame = art.report_frame_index(elapsed)?;
+            let frame = art.report_frame_at(seat_index, seat_frame, canvas)?;
+            Some((seat_index, seat_frame, frame))
         });
-        let lead = reporter.and_then(|(_, elapsed, _)| {
-            if (2.0..3.5).contains(&elapsed) {
-                art.report_frame(0, elapsed - 2.0, canvas)
+        let lead = reporter.and_then(|(_, seat_frame, _)| {
+            if (24..42).contains(&seat_frame) {
+                art.report_frame_at(0, seat_frame - 24, canvas)
             } else {
                 None
             }
@@ -443,12 +445,13 @@ mod tests {
         let sheets = art.sheets();
         let seats = office.seats();
         let rep = reporter.and_then(|(seat, elapsed)| {
-            art.report_frame(seat, elapsed, canvas)
-                .map(|(anim, rect, depth)| (seat, anim, rect, depth))
+            let seat_frame = art.report_frame_index(elapsed)?;
+            art.report_frame_at(seat, seat_frame, canvas)
+                .map(|(anim, rect, depth)| (seat, seat_frame, anim, rect, depth))
         });
-        let lead = reporter.and_then(|(_, elapsed)| {
-            if (2.0..3.5).contains(&elapsed) && rep.is_some() {
-                art.report_frame(0, elapsed - 2.0, canvas)
+        let lead = rep.and_then(|(_, seat_frame, _, _, _)| {
+            if (24..42).contains(&seat_frame) {
+                art.report_frame_at(0, seat_frame - 24, canvas)
             } else {
                 None
             }
@@ -465,14 +468,14 @@ mod tests {
                     expected.push((anim.texture_id, *rect, anim.uv));
                 }
             }
-            if let Some((_, anim, rect, depth)) = &rep {
+            if let Some((_, _, anim, rect, depth)) = &rep {
                 if *depth == gap {
                     expected.push((anim.texture_id, *rect, anim.uv));
                 }
             }
             let seat = &seats[seat_index];
             if seat.agent.is_none()
-                || rep.as_ref().is_some_and(|(s, _, _, _)| *s == seat_index)
+                || rep.as_ref().is_some_and(|(s, _, _, _, _)| *s == seat_index)
                 || (seat_index == 0 && lead.is_some())
             {
                 continue;
@@ -486,7 +489,7 @@ mod tests {
                 expected.push((anim.texture_id, *rect, anim.uv));
             }
         }
-        if let Some((_, anim, rect, depth)) = &rep {
+        if let Some((_, _, anim, rect, depth)) = &rep {
             if *depth == super::DRAW_ORDER.len() {
                 expected.push((anim.texture_id, *rect, anim.uv));
             }
@@ -648,5 +651,108 @@ mod tests {
         let lead_tex = disabled_art.sheets()[0].frame(0.3, 1.0, 0).texture_id;
         assert!(fb_meshes.iter().any(|(id, _, _)| *id == observer_tex));
         assert!(fb_meshes.iter().any(|(id, _, _)| *id == lead_tex));
+    }
+
+    #[test]
+    fn office_report_render_keeps_seat_and_lead_in_sync_at_12fps_boundaries() {
+        let meta: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../animations/office/report/frames.json"))
+                .unwrap();
+        let page = image::load_from_memory_with_format(
+            include_bytes!("../../animations/office/report/page_000.png"),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let (pw, ph) = (page.width() as f32, page.height() as f32);
+        let entry_uv = |entry: &serde_json::Value| {
+            let src = entry["src"].as_array().unwrap();
+            let sx = src[0].as_f64().unwrap() as f32;
+            let sy = src[1].as_f64().unwrap() as f32;
+            let sw = src[2].as_f64().unwrap() as f32;
+            let sh = src[3].as_f64().unwrap() as f32;
+            Rect::from_min_max(pos2(sx / pw, sy / ph), pos2((sx + sw) / pw, (sy + sh) / ph))
+        };
+        let uv_approx_eq = |a: Rect, b: Rect| {
+            (a.min - b.min).abs().max_elem() < 1e-6 && (a.max - b.max).abs().max_elem() < 1e-6
+        };
+
+        let ctx = eframe::egui::Context::default();
+        let art = super::Art::load(&ctx).expect("load embedded office art");
+        let seat_entries = meta["seats"]["6"].as_array().unwrap();
+        let lead_entries = meta["lead"].as_array().unwrap();
+        let lead_sheet_tex = art.sheets()[0].frame(0.3, 1.0, 0).texture_id;
+        let report_tex = art
+            .report_frame(
+                0,
+                0.0,
+                Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 720.0)),
+            )
+            .unwrap()
+            .0
+            .texture_id;
+
+        let mut timestamps: Vec<(String, f64, usize)> = (24..42)
+            .map(|k| (format!("{k}/12"), k as f64 / 12.0, k))
+            .collect();
+        for j in 0..18 {
+            timestamps.push((format!("2+{j}/12"), 2.0 + j as f64 / 12.0, 24 + j));
+        }
+
+        for (label, elapsed, seat_idx) in timestamps {
+            let lead_idx = seat_idx - 24;
+            let mut office = super::Office::new();
+            let initial = vec![test_session("s1", "busy", &["fixer"], &["f1"])];
+            office.update_sessions(&initial, None);
+            let done = vec![test_session("s1", "busy", &[], &[])];
+            office.update_sessions(&done, None);
+            assert!(!office.advance_reports(0.0, 1.0));
+            assert!(!office.advance_reports(elapsed, 1.0));
+
+            let (meshes, _, _) = render_frame(&ctx, &done, &office, &art, 0.3);
+            assert!(
+                !meshes.iter().any(|(id, _, _)| *id == lead_sheet_tex),
+                "{label}: lead original sprite must be replaced"
+            );
+            let drawn_reports: Vec<_> = meshes
+                .iter()
+                .filter(|(id, _, _)| *id == report_tex)
+                .copied()
+                .collect();
+            assert_eq!(drawn_reports.len(), 2, "{label}: expected lead + seat");
+
+            let expected_lead_uv = entry_uv(&lead_entries[lead_idx]);
+            let expected_seat_uv = entry_uv(&seat_entries[seat_idx]);
+            assert!(
+                uv_approx_eq(drawn_reports[0].2, expected_lead_uv),
+                "{label}: lead frame mismatch (expected idx {lead_idx} uv {expected_lead_uv:?}, got {:?})",
+                drawn_reports[0].2
+            );
+            assert!(
+                uv_approx_eq(drawn_reports[1].2, expected_seat_uv),
+                "{label}: seat frame mismatch (expected idx {seat_idx} uv {expected_seat_uv:?}, got {:?})",
+                drawn_reports[1].2
+            );
+        }
+
+        // Boundaries just outside [24, 42) must not replace seat 0.
+        for (label, elapsed) in [("23/12", 23.0_f64 / 12.0), ("42/12", 42.0_f64 / 12.0)] {
+            let mut office = super::Office::new();
+            let initial = vec![test_session("s1", "busy", &["fixer"], &["f1"])];
+            office.update_sessions(&initial, None);
+            let done = vec![test_session("s1", "busy", &[], &[])];
+            office.update_sessions(&done, None);
+            assert!(!office.advance_reports(0.0, 1.0));
+            assert!(!office.advance_reports(elapsed, 1.0));
+            let (meshes, _, _) = render_frame(&ctx, &done, &office, &art, 0.3);
+            assert!(
+                meshes.iter().any(|(id, _, _)| *id == lead_sheet_tex),
+                "{label}: lead original sprite must be visible"
+            );
+            assert_eq!(
+                meshes.iter().filter(|(id, _, _)| *id == report_tex).count(),
+                1,
+                "{label}: only reporter should draw from atlas"
+            );
+        }
     }
 }
