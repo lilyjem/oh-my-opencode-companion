@@ -71,7 +71,6 @@ const SEATS: [SeatSpec<'static>; SEAT_COUNT] = [
     },
 ];
 
-// Kept pub(in crate::app) temporarily until src/app.rs drops synthetic_office_art.
 struct SeatSpec<'a> {
     name: &'static str,
     draw_rect: [u32; 4],
