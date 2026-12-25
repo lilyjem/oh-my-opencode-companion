@@ -1951,6 +1951,8 @@ fn is_pid_alive(_pid: u32) -> bool {
     true
 }
 
+mod office;
+
 #[cfg(test)]
 mod popup_tests;
 
