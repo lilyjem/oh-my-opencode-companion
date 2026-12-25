@@ -4,7 +4,7 @@ use crate::state::{CompanionAgentDetail, SessionInfo};
 
 pub(super) const RESIDENT_COUNT: usize = 7;
 pub(super) const VISITOR_COUNT: usize = 4;
-pub(super) const SEAT_COUNT: usize = RESIDENT_COUNT + VISITOR_COUNT;
+const SEAT_COUNT: usize = RESIDENT_COUNT + VISITOR_COUNT;
 
 pub(super) const RESIDENT_AGENTS: [&str; RESIDENT_COUNT] = [
     "orchestrator",
@@ -52,10 +52,6 @@ impl Seat {
     pub(super) fn is_active(&self) -> bool {
         !self.source_indices.is_empty()
     }
-
-    pub(super) fn primary_source_index(&self) -> Option<usize> {
-        self.source_indices.first().copied()
-    }
 }
 
 pub(super) struct Office {
@@ -79,23 +75,25 @@ struct IncomingVisitor {
 }
 
 fn resident_seat_index(agent: &str) -> Option<usize> {
-    if agent.starts_with("councillor-") {
-        return Some(2);
-    }
+    let normalized = if agent == "councillor" || agent.starts_with("councillor-") {
+        "council"
+    } else {
+        agent
+    };
     RESIDENT_AGENTS
         .iter()
-        .position(|resident| *resident == agent)
+        .position(|resident| *resident == normalized)
 }
 
-pub(super) fn matching_detail<'a>(
-    session: &'a SessionInfo,
+pub(super) fn matching_detail(
+    session: &SessionInfo,
     source_index: usize,
-    agent: &str,
-) -> Option<&'a CompanionAgentDetail> {
+) -> Option<&CompanionAgentDetail> {
+    let agent = session.active_agents.get(source_index)?;
     session
         .active_agent_details
         .get(source_index)
-        .filter(|detail| detail.agent == agent)
+        .filter(|detail| detail.agent == *agent)
 }
 
 fn visitor_key(
@@ -104,8 +102,8 @@ fn visitor_key(
     agent: &str,
     occurrences: &mut HashMap<String, usize>,
 ) -> VisitorKey {
-    if let Some(detail) = matching_detail(session, source_index, agent)
-        .filter(|detail| !detail.session_id.trim().is_empty())
+    if let Some(detail) =
+        matching_detail(session, source_index).filter(|detail| !detail.session_id.trim().is_empty())
     {
         VisitorKey::Detail {
             agent: agent.to_string(),
@@ -187,7 +185,6 @@ impl Office {
                 .find(|(idx, visitor)| !claimed[*idx] && visitor.key == *existing_key)
             {
                 claimed[idx] = true;
-                seat.agent = Some(visitor.agent.clone());
                 seat.source_indices.clear();
                 seat.source_indices.push(visitor.source_index);
             } else {
@@ -221,24 +218,12 @@ impl Office {
         self.overflow = 0;
     }
 
-    pub(super) fn seats(&self) -> &[Seat; SEAT_COUNT] {
-        &self.seats
-    }
-
     pub(super) fn residents(&self) -> &[Seat] {
         &self.seats[..RESIDENT_COUNT]
     }
 
     pub(super) fn visitors(&self) -> &[Seat] {
         &self.seats[RESIDENT_COUNT..]
-    }
-
-    pub(super) fn resident_count(&self) -> usize {
-        self.residents().len()
-    }
-
-    pub(super) fn visitor_count(&self) -> usize {
-        self.visitors().len()
     }
 
     pub(super) fn overflow(&self) -> usize {
@@ -248,7 +233,7 @@ impl Office {
 
 #[cfg(test)]
 mod tests {
-    use super::{Office, RESIDENT_AGENTS, RESIDENT_COUNT, SEAT_COUNT, VISITOR_COUNT};
+    use super::{matching_detail, Office, RESIDENT_AGENTS, RESIDENT_COUNT, VISITOR_COUNT};
     use crate::state::{CompanionAgentDetail, SessionInfo};
 
     fn make_session(
@@ -285,9 +270,12 @@ mod tests {
         let mut office = Office::new();
         office.update(&make_session("s1", "/proj-a", &[], vec![]));
 
-        assert_eq!(office.seats().len(), SEAT_COUNT);
-        assert_eq!(office.resident_count(), RESIDENT_COUNT);
-        assert_eq!(office.visitor_count(), VISITOR_COUNT);
+        assert_eq!(office.residents().len(), RESIDENT_COUNT);
+        assert_eq!(office.visitors().len(), VISITOR_COUNT);
+        assert_eq!(
+            office.visitors().iter().filter(|s| s.is_active()).count(),
+            0
+        );
         assert_eq!(office.overflow(), 0);
 
         for (seat, expected) in office.residents().iter().zip(RESIDENT_AGENTS) {
@@ -313,6 +301,7 @@ mod tests {
             "/proj-a",
             &[
                 "fixer",
+                "councillor",
                 "councillor-alpha",
                 "council",
                 "councillor-beta",
@@ -324,13 +313,16 @@ mod tests {
 
         office.update(&session);
 
-        assert_eq!(office.seats()[0].agent.as_deref(), Some("orchestrator"));
-        assert_eq!(office.seats()[0].source_indices, vec![5]);
-        assert_eq!(office.seats()[2].agent.as_deref(), Some("council"));
-        assert_eq!(office.seats()[2].source_indices, vec![1, 2, 3]);
-        assert_eq!(office.seats()[6].agent.as_deref(), Some("fixer"));
-        assert_eq!(office.seats()[6].source_indices, vec![0, 4]);
-        assert!(office.visitors().iter().all(|seat| !seat.is_active()));
+        assert_eq!(office.residents()[0].agent.as_deref(), Some("orchestrator"));
+        assert_eq!(office.residents()[0].source_indices, vec![6]);
+        assert_eq!(office.residents()[2].agent.as_deref(), Some("council"));
+        assert_eq!(office.residents()[2].source_indices, vec![1, 2, 3, 4]);
+        assert_eq!(office.residents()[6].agent.as_deref(), Some("fixer"));
+        assert_eq!(office.residents()[6].source_indices, vec![0, 5]);
+        assert_eq!(
+            office.visitors().iter().filter(|s| s.is_active()).count(),
+            0
+        );
         assert_eq!(office.overflow(), 0);
     }
 
@@ -353,11 +345,10 @@ mod tests {
 
         office.update(&session);
 
-        assert_eq!(office.seats()[3].agent.as_deref(), Some("oracle"));
-        assert_eq!(office.seats()[3].source_indices, vec![2]);
+        assert_eq!(office.residents()[3].agent.as_deref(), Some("oracle"));
+        assert_eq!(office.residents()[3].source_indices, vec![2]);
         assert_eq!(office.visitors()[0].agent.as_deref(), Some("guest-a"));
         assert_eq!(office.visitors()[0].source_indices, vec![4]);
-        assert_eq!(office.visitors()[0].primary_source_index(), Some(4));
         assert!(office.visitors()[1..].iter().all(|seat| !seat.is_active()));
         assert_eq!(office.overflow(), 0);
     }
@@ -391,10 +382,7 @@ mod tests {
 
         assert_eq!(office.visitors()[0].agent.as_deref(), Some("acp-a"));
         assert_eq!(office.visitors()[0].source_indices, vec![1]);
-        assert_eq!(
-            second.active_agent_details[1].session_id,
-            "child-a"
-        );
+        assert_eq!(second.active_agent_details[1].session_id, "child-a");
         assert_eq!(office.visitors()[1].agent.as_deref(), Some("acp-b"));
         assert_eq!(office.visitors()[1].source_indices, vec![2]);
         assert_eq!(office.visitors()[2].agent.as_deref(), Some("acp-c"));
@@ -433,8 +421,11 @@ mod tests {
         );
         office.update(&five);
 
-        assert_eq!(office.resident_count(), 7);
-        assert_eq!(office.visitor_count(), 4);
+        assert_eq!(office.residents().len(), 7);
+        assert_eq!(
+            office.visitors().iter().filter(|s| s.is_active()).count(),
+            4
+        );
         assert_eq!(office.overflow(), 1);
         assert_eq!(office.visitors()[0].agent.as_deref(), Some("v1"));
         assert_eq!(office.visitors()[0].source_indices, vec![4]);
@@ -447,13 +438,59 @@ mod tests {
     }
 
     #[test]
+    fn same_name_visitors_retain_seats_by_detail_session_id_after_reorder_and_leave() {
+        let mut office = Office::new();
+        office.update(&make_session(
+            "s1",
+            "/proj-a",
+            &["acp", "acp"],
+            vec![detail("id-a", "acp"), detail("id-b", "acp")],
+        ));
+        assert_eq!(office.visitors()[0].source_indices, vec![0]);
+        assert_eq!(office.visitors()[1].source_indices, vec![1]);
+
+        let reordered = make_session(
+            "s1",
+            "/proj-a",
+            &["acp", "acp"],
+            vec![detail("id-b", "acp"), detail("id-a", "acp")],
+        );
+        office.update(&reordered);
+        assert_eq!(office.visitors()[0].source_indices, vec![1]);
+        assert_eq!(
+            matching_detail(&reordered, 1).map(|d| d.session_id.as_str()),
+            Some("id-a")
+        );
+        assert_eq!(office.visitors()[1].source_indices, vec![0]);
+        assert_eq!(
+            matching_detail(&reordered, 0).map(|d| d.session_id.as_str()),
+            Some("id-b")
+        );
+
+        // When id-a leaves, id-b must stay in seat 1 rather than falling back to seat 0.
+        let survivor_only = make_session("s1", "/proj-a", &["acp"], vec![detail("id-b", "acp")]);
+        office.update(&survivor_only);
+        assert!(!office.visitors()[0].is_active());
+        assert_eq!(office.visitors()[1].agent.as_deref(), Some("acp"));
+        assert_eq!(office.visitors()[1].source_indices, vec![0]);
+        assert_eq!(
+            office.visitors().iter().filter(|s| s.is_active()).count(),
+            1
+        );
+        assert_eq!(office.overflow(), 0);
+    }
+
+    #[test]
     fn five_new_visitors_at_once_seat_first_four_and_overflow_one() {
         let mut office = Office::new();
         let five = make_session("s1", "/proj-a", &["v1", "v2", "v3", "v4", "v5"], vec![]);
         office.update(&five);
 
-        assert_eq!(office.resident_count(), 7);
-        assert_eq!(office.visitor_count(), 4);
+        assert_eq!(office.residents().len(), 7);
+        assert_eq!(
+            office.visitors().iter().filter(|s| s.is_active()).count(),
+            4
+        );
         assert_eq!(office.overflow(), 1);
         assert_eq!(office.visitors()[0].source_indices, vec![0]);
         assert_eq!(office.visitors()[1].source_indices, vec![1]);
@@ -501,8 +538,34 @@ mod tests {
         assert!(!office.visitors()[1].is_active());
         assert_eq!(office.visitors()[2].agent.as_deref(), Some("solo"));
         assert_eq!(office.visitors()[2].source_indices, vec![2]);
-        assert_eq!(office.seats()[6].source_indices, vec![0]);
+        assert_eq!(office.residents()[6].source_indices, vec![0]);
         assert_eq!(office.overflow(), 0);
+    }
+
+    #[test]
+    fn matching_detail_requires_positional_raw_agent_match_and_supports_aliases() {
+        let session = make_session(
+            "s1",
+            "/proj-a",
+            &["councillor", "councillor-alpha", "guest", "missing"],
+            vec![
+                detail("d0", "councillor"),
+                detail("d1", "councillor-alpha"),
+                detail("d2", "other-agent"),
+            ],
+        );
+
+        assert_eq!(
+            matching_detail(&session, 0).map(|d| d.session_id.as_str()),
+            Some("d0")
+        );
+        assert_eq!(
+            matching_detail(&session, 1).map(|d| d.session_id.as_str()),
+            Some("d1")
+        );
+        assert!(matching_detail(&session, 2).is_none());
+        assert!(matching_detail(&session, 3).is_none());
+        assert!(matching_detail(&session, 99).is_none());
     }
 
     #[test]
