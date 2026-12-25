@@ -65,16 +65,13 @@ impl RoleSnapshot {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct PublisherSnapshot {
-    roles: BTreeMap<String, RoleSnapshot>,
-    visitor_keys: BTreeMap<String, Vec<VisitorKey>>,
-}
+type RoleMap = BTreeMap<String, RoleSnapshot>;
+type VisitorKeyMap = BTreeMap<PublisherKey, BTreeMap<String, Vec<VisitorKey>>>;
 
 #[derive(Default)]
 pub(super) struct Reports {
     scope: Option<Option<String>>,
-    baseline: BTreeMap<PublisherKey, PublisherSnapshot>,
+    baseline: BTreeMap<PublisherKey, RoleMap>,
     queue: Vec<PendingReport>,
 }
 
@@ -85,7 +82,7 @@ impl Reports {
         project: Option<&str>,
         seats: &[Seat; SEAT_COUNT],
     ) {
-        let snapshot = build_snapshot(sessions, project);
+        let (snapshot, next_visitor_keys) = build_snapshot(sessions, project);
         if self.scope.as_ref().map(|s| s.as_deref()) != Some(project) {
             self.reset();
             self.scope = Some(project.map(str::to_string));
@@ -101,20 +98,20 @@ impl Reports {
 
         let mut batch: [Option<BTreeSet<PublisherKey>>; SEAT_COUNT] = Default::default();
         let empty_role = RoleSnapshot::new_tracked();
-        for (pub_key, prev_pub) in &self.baseline {
-            let Some(next_pub) = snapshot.get(pub_key) else {
+        for (pub_key, prev_roles) in &self.baseline {
+            let Some(next_roles) = snapshot.get(pub_key) else {
                 continue;
             };
-            for (role, prev_role) in &prev_pub.roles {
-                let next_role = next_pub.roles.get(role).unwrap_or(&empty_role);
+            for (role, prev_role) in prev_roles {
+                let next_role = next_roles.get(role).unwrap_or(&empty_role);
                 if let Some(seat) = resident_seat_index(role) {
                     if seat > 0 && role_departed(prev_role, next_role) {
                         record_departure(&mut batch, seat, pub_key);
                     }
                 } else {
-                    let next_keys = next_pub
-                        .visitor_keys
-                        .get(role)
+                    let next_keys = next_visitor_keys
+                        .get(pub_key)
+                        .and_then(|roles| roles.get(role))
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
                     record_visitor_departures(
@@ -153,15 +150,15 @@ impl Reports {
 fn build_snapshot(
     sessions: &[SessionInfo],
     project: Option<&str>,
-) -> BTreeMap<PublisherKey, PublisherSnapshot> {
-    let mut snapshot: BTreeMap<PublisherKey, PublisherSnapshot> = BTreeMap::new();
+) -> (BTreeMap<PublisherKey, RoleMap>, VisitorKeyMap) {
+    let mut snapshot: BTreeMap<PublisherKey, RoleMap> = BTreeMap::new();
+    let mut visitor_keys: VisitorKeyMap = BTreeMap::new();
     for session in sessions {
         if project.is_some_and(|cwd| session.cwd != cwd) {
             continue;
         }
-        let pub_snap = snapshot
-            .entry(PublisherKey::from_session(session))
-            .or_default();
+        let pub_key = PublisherKey::from_session(session);
+        let roles = snapshot.entry(pub_key.clone()).or_default();
         let mut occurrences = HashMap::new();
         for (raw_index, agent) in session.active_agents.iter().enumerate() {
             if matches!(agent.as_str(), "intro" | "input") {
@@ -174,27 +171,26 @@ fn build_snapshot(
                 if seat_index == 0 {
                     continue;
                 }
-                pub_snap
-                    .roles
+                roles
                     .entry(RESIDENT_AGENTS[seat_index].to_string())
                     .or_insert_with(RoleSnapshot::new_tracked)
                     .record(detail_id);
                 continue;
             }
-            pub_snap
-                .roles
+            roles
                 .entry(agent.clone())
                 .or_insert_with(RoleSnapshot::new_tracked)
                 .record(detail_id);
             let key = visitor_key(session, raw_index, agent, &mut occurrences);
-            pub_snap
-                .visitor_keys
+            visitor_keys
+                .entry(pub_key.clone())
+                .or_default()
                 .entry(agent.clone())
                 .or_default()
                 .push(key);
         }
     }
-    snapshot
+    (snapshot, visitor_keys)
 }
 
 fn role_departed(prev: &RoleSnapshot, next: &RoleSnapshot) -> bool {
@@ -738,30 +734,95 @@ mod tests {
         let mut reports = Reports::default();
         let count = MAX_TRACKED_IDS_PER_ROLE + 1;
 
-        let make_many = |offset: usize, len: usize| {
-            let agents = vec!["fixer"; len];
+        let make_many = |role: &str, offset: usize, len: usize| {
+            let agents = vec![role; len];
             let details = (offset..offset + len)
-                .map(|i| detail(&format!("id-{i}"), "fixer"))
+                .map(|i| detail(&format!("id-{i}"), role))
                 .collect();
             vec![session("s1", "/proj-a", Some(1), &agents, details)]
         };
 
-        let s1 = make_many(0, count);
+        let s1 = make_many("fixer", 0, count);
         reports.observe(&s1, None, office.seats());
         office.update_sessions(&s1, None);
         assert!(reports.queue().is_empty());
 
         // Same count with replaced IDs while over cap falls back to count: 0 reports.
-        let s2 = make_many(100, count);
+        let s2 = make_many("fixer", 100, count);
         reports.observe(&s2, None, office.seats());
         office.update_sessions(&s2, None);
         assert!(reports.queue().is_empty());
 
         // Dropping by one while previous snapshot was capped reports once.
-        let s3 = make_many(100, count - 1);
+        let s3 = make_many("fixer", 100, count - 1);
         reports.observe(&s3, None, office.seats());
         office.update_sessions(&s3, None);
         assert_eq!(reports.queue().len(), 1);
         assert_eq!(reports.queue()[0].seat, 6);
+
+        // Visitor role above cap stores count-only in baseline and drops only seated mismatches.
+        let mut visitor_office = Office::new();
+        let v1 = make_many("acp", 0, count);
+        visitor_office.update_sessions(&v1, None);
+        let key = pub_key("/proj-a", "s1", Some(1));
+        let stored = &visitor_office.reports.baseline[&key]["acp"];
+        assert!(stored.ids.is_none());
+        assert_eq!(stored.count, count);
+        assert!(visitor_office.reports.queue().is_empty());
+
+        // Replaced IDs at same count while capped: 0 reports.
+        let v2 = make_many("acp", 100, count);
+        visitor_office.update_sessions(&v2, None);
+        assert!(visitor_office.reports.queue().is_empty());
+
+        // Seated visitor id-100 (seat 7) leaves while id-101..164 stay: reports seat 7 once.
+        let v3 = make_many("acp", 101, count - 1);
+        visitor_office.update_sessions(&v3, None);
+        assert_eq!(visitor_office.reports.queue().len(), 1);
+        assert_eq!(visitor_office.reports.queue()[0].seat, RESIDENT_COUNT);
+    }
+
+    #[test]
+    fn report_diff_office_update_sessions_observes_before_reseating_visitors() {
+        let mut office = Office::new();
+
+        let initial = vec![session(
+            "s1",
+            "/proj-a",
+            Some(7),
+            &["v1", "v2", "v3", "v4"],
+            vec![
+                detail("d1", "v1"),
+                detail("d2", "v2"),
+                detail("d3", "v3"),
+                detail("d4", "v4"),
+            ],
+        )];
+        office.update_sessions(&initial, None);
+        assert!(office.reports.queue().is_empty());
+
+        // v2 (seat 8) departs while v1, v3, v4 reorder and newcomer v5 immediately takes seat 8.
+        // If observe ran after reseating, seat 8 would already hold v5 and v2 would go undetected.
+        let updated = vec![session(
+            "s1",
+            "/proj-a",
+            Some(7),
+            &["v4", "v5", "v1", "v3"],
+            vec![
+                detail("d4", "v4"),
+                detail("d5", "v5"),
+                detail("d1", "v1"),
+                detail("d3", "v3"),
+            ],
+        )];
+        office.update_sessions(&updated, None);
+
+        assert_eq!(office.visitors()[1].agent.as_deref(), Some("v5"));
+        assert_eq!(office.reports.queue().len(), 1);
+        assert_eq!(office.reports.queue()[0].seat, RESIDENT_COUNT + 1);
+        assert_eq!(
+            office.reports.queue()[0].sources,
+            [pub_key("/proj-a", "s1", Some(7))].into_iter().collect()
+        );
     }
 }
