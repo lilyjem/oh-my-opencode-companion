@@ -7,12 +7,13 @@ use super::{
 use crate::state::SessionInfo;
 
 const MAX_TRACKED_IDS_PER_ROLE: usize = 64;
+const REPORT_DURATION: f64 = 5.0;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct PublisherKey {
-    pub(super) cwd: String,
-    pub(super) session_id: String,
-    pub(super) pid: Option<u32>,
+struct PublisherKey {
+    cwd: String,
+    session_id: String,
+    pid: Option<u32>,
 }
 
 impl PublisherKey {
@@ -26,9 +27,14 @@ impl PublisherKey {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PendingReport {
-    pub(super) seat: usize,
-    pub(super) sources: BTreeSet<PublisherKey>,
+struct PendingReport {
+    seat: usize,
+    sources: BTreeSet<PublisherKey>,
+}
+
+struct ActiveReport {
+    seat: usize,
+    elapsed: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +79,9 @@ pub(super) struct Reports {
     scope: Option<Option<String>>,
     baseline: BTreeMap<PublisherKey, RoleMap>,
     queue: Vec<PendingReport>,
+    // Serial shared approach path until art evidence proves paths disjoint.
+    active: Option<ActiveReport>,
+    last_now: Option<f64>,
 }
 
 impl Reports {
@@ -139,10 +148,64 @@ impl Reports {
         self.scope = None;
         self.baseline.clear();
         self.queue.clear();
+        self.active = None;
+        self.last_now = None;
+    }
+
+    pub(super) fn reserved(&self, seat: usize) -> bool {
+        self.active.as_ref().is_some_and(|trip| trip.seat == seat)
+            || self.queue.iter().any(|item| item.seat == seat)
+    }
+
+    pub(super) fn report_time(&self, seat: usize) -> Option<f64> {
+        self.active
+            .as_ref()
+            .filter(|trip| trip.seat == seat)
+            .map(|trip| trip.elapsed)
+    }
+
+    pub(super) fn advance(&mut self, now: f64, speed: f32) -> bool {
+        if !now.is_finite() {
+            return false;
+        }
+        let dt = match self.last_now {
+            Some(prev) if now > prev => {
+                self.last_now = Some(now);
+                now - prev
+            }
+            Some(_) => 0.0,
+            None => {
+                self.last_now = Some(now);
+                0.0
+            }
+        };
+
+        let mut needs_reseat = false;
+        if let Some(active) = self.active.as_mut() {
+            let scale = f64::from(crate::gifs::normalized_speed(speed));
+            active.elapsed += dt * scale;
+            if active.elapsed >= REPORT_DURATION {
+                let finished_seat = active.seat;
+                self.active = None;
+                if finished_seat >= RESIDENT_COUNT && !self.reserved(finished_seat) {
+                    needs_reseat = true;
+                }
+            }
+        }
+
+        if self.active.is_none() && !self.queue.is_empty() {
+            let next = self.queue.remove(0);
+            self.active = Some(ActiveReport {
+                seat: next.seat,
+                elapsed: 0.0,
+            });
+        }
+
+        needs_reseat
     }
 
     #[cfg(test)]
-    pub(super) fn queue(&self) -> &[PendingReport] {
+    fn queue(&self) -> &[PendingReport] {
         &self.queue
     }
 }
@@ -231,6 +294,7 @@ fn record_visitor_departures(
             let target = VisitorKey {
                 publisher_session_id: pub_key.session_id.clone(),
                 publisher_cwd: pub_key.cwd.clone(),
+                publisher_pid: pub_key.pid,
                 agent: role.to_string(),
                 identity: VisitorIdentity::Detail(id.clone()),
             };
@@ -259,6 +323,7 @@ fn record_visitor_departures(
         };
         if key.publisher_cwd != pub_key.cwd
             || key.publisher_session_id != pub_key.session_id
+            || key.publisher_pid != pub_key.pid
             || key.agent != role
         {
             continue;
@@ -587,6 +652,7 @@ mod tests {
 
         // No-detail visitors: 2 -> 1 reports the trailing occurrence seat.
         reports.reset();
+        office.reset_reports();
         let u1 = vec![session("s1", "/proj-a", Some(1), &["acp", "acp"], vec![])];
         reports.observe(&u1, None, office.seats());
         office.update_sessions(&u1, None);
@@ -801,8 +867,8 @@ mod tests {
         office.update_sessions(&initial, None);
         assert!(office.reports.queue().is_empty());
 
-        // v2 (seat 8) departs while v1, v3, v4 reorder and newcomer v5 immediately takes seat 8.
-        // If observe ran after reseating, seat 8 would already hold v5 and v2 would go undetected.
+        // v2 (seat 8) departs while v1, v3, v4 reorder and newcomer v5 tries to take a seat.
+        // If observe ran after reseating, seat 8 would be cleared/reassigned and v2 would go undetected.
         let updated = vec![session(
             "s1",
             "/proj-a",
@@ -817,12 +883,459 @@ mod tests {
         )];
         office.update_sessions(&updated, None);
 
-        assert_eq!(office.visitors()[1].agent.as_deref(), Some("v5"));
+        assert_eq!(office.visitors()[1].agent.as_deref(), Some("v2"));
+        assert!(!office.visitors()[1].is_active());
+        assert!(office.reports.reserved(RESIDENT_COUNT + 1));
+        assert_eq!(office.overflow(), 1);
         assert_eq!(office.reports.queue().len(), 1);
         assert_eq!(office.reports.queue()[0].seat, RESIDENT_COUNT + 1);
         assert_eq!(
             office.reports.queue()[0].sources,
             [pub_key("/proj-a", "s1", Some(7))].into_iter().collect()
         );
+
+        // Once the trip finishes, reseat releases seat 8 and promotes v5 while keeping survivors stable.
+        assert!(!office.advance_reports(0.0, 1.0));
+        assert!(office.advance_reports(5.0, 1.0));
+        office.reseat(&updated, None);
+        assert_eq!(office.visitors()[0].agent.as_deref(), Some("v1"));
+        assert_eq!(office.visitors()[1].agent.as_deref(), Some("v5"));
+        assert_eq!(office.visitors()[2].agent.as_deref(), Some("v3"));
+        assert_eq!(office.visitors()[3].agent.as_deref(), Some("v4"));
+        assert_eq!(office.overflow(), 0);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ReportPhase {
+        StandUp,
+        WalkOut,
+        Handover,
+        Return,
+    }
+
+    fn phase_at(elapsed: f64) -> ReportPhase {
+        if elapsed < 0.5 {
+            ReportPhase::StandUp
+        } else if elapsed < 2.0 {
+            ReportPhase::WalkOut
+        } else if elapsed < 3.5 {
+            ReportPhase::Handover
+        } else {
+            ReportPhase::Return
+        }
+    }
+
+    #[test]
+    fn report_trip_phases_clock_speed_and_single_release() {
+        let mut office = Office::new();
+        let initial = vec![session(
+            "s1",
+            "/proj-a",
+            Some(1),
+            &["fixer", "fixer", "fixer", "fixer", "fixer"],
+            vec![
+                detail("f1", "fixer"),
+                detail("f2", "fixer"),
+                detail("f3", "fixer"),
+                detail("f4", "fixer"),
+                detail("f5", "fixer"),
+            ],
+        )];
+        office.update_sessions(&initial, None);
+
+        // One task finishes while 4 remain active: trip speed must not multiply by load tier.
+        let one_done = vec![session(
+            "s1",
+            "/proj-a",
+            Some(1),
+            &["fixer", "fixer", "fixer", "fixer"],
+            vec![
+                detail("f2", "fixer"),
+                detail("f3", "fixer"),
+                detail("f4", "fixer"),
+                detail("f5", "fixer"),
+            ],
+        )];
+        office.update_sessions(&one_done, None);
+        assert!(office.reports.reserved(6));
+
+        assert!(!office.advance_reports(10.0, 1.0));
+        assert_eq!(office.report_time(6), Some(0.0));
+        assert_eq!(
+            phase_at(office.report_time(6).unwrap()),
+            ReportPhase::StandUp
+        );
+
+        // Same timestamp and backward/NaN timestamps do not advance.
+        assert!(!office.advance_reports(10.0, 1.0));
+        assert_eq!(office.report_time(6), Some(0.0));
+        assert!(!office.advance_reports(9.0, 1.0));
+        assert_eq!(office.report_time(6), Some(0.0));
+        assert!(!office.advance_reports(f64::NAN, 1.0));
+        assert_eq!(office.report_time(6), Some(0.0));
+
+        // Half speed: 1.0s wall time -> 0.5s trip time (WalkOut).
+        assert!(!office.advance_reports(11.0, 0.5));
+        assert_eq!(office.report_time(6), Some(0.5));
+        assert_eq!(
+            phase_at(office.report_time(6).unwrap()),
+            ReportPhase::WalkOut
+        );
+
+        // Double speed: 0.75s wall time -> +1.5s = 2.0s trip time (Handover).
+        assert!(!office.advance_reports(11.75, 2.0));
+        assert_eq!(office.report_time(6), Some(2.0));
+        assert_eq!(
+            phase_at(office.report_time(6).unwrap()),
+            ReportPhase::Handover
+        );
+
+        // Normal speed (NaN falls back to 1.0): +1.5s = 3.5s (Return).
+        assert!(!office.advance_reports(13.25, f32::NAN));
+        assert_eq!(office.report_time(6), Some(3.5));
+        assert_eq!(
+            phase_at(office.report_time(6).unwrap()),
+            ReportPhase::Return
+        );
+
+        // Clamped min speed 0.1 -> 0.25: +2.0s wall -> +0.5s = 4.0s.
+        assert!(!office.advance_reports(15.25, 0.1));
+        assert_eq!(office.report_time(6), Some(4.0));
+
+        // Clamped max speed 9.0 -> 4.0: +0.25s wall -> +1.0s = 5.0s (Finished).
+        // Resident finish does not require visitor reseat.
+        assert!(!office.advance_reports(15.5, 9.0));
+        assert_eq!(office.report_time(6), None);
+        assert!(!office.reports.reserved(6));
+
+        // Visitor crossing past end releases exactly once.
+        office.reset_reports();
+        let v1 = vec![session(
+            "s1",
+            "/proj-a",
+            Some(1),
+            &["acp"],
+            vec![detail("a1", "acp")],
+        )];
+        office.update_sessions(&v1, None);
+        let v0 = vec![session("s1", "/proj-a", Some(1), &[], vec![])];
+        office.update_sessions(&v0, None);
+        assert!(office.reports.reserved(RESIDENT_COUNT));
+        assert!(!office.advance_reports(20.0, 1.0));
+        assert_eq!(office.report_time(RESIDENT_COUNT), Some(0.0));
+        assert!(office.advance_reports(26.0, 1.0));
+        assert_eq!(office.report_time(RESIDENT_COUNT), None);
+        assert!(!office.reports.reserved(RESIDENT_COUNT));
+        assert!(!office.advance_reports(27.0, 1.0));
+    }
+
+    #[test]
+    fn report_trip_two_to_one_to_zero_appends_at_most_one_and_new_work_does_not_interrupt() {
+        let mut office = Office::new();
+        let two = vec![session(
+            "s1",
+            "/proj-a",
+            Some(1),
+            &["fixer", "fixer"],
+            vec![detail("f1", "fixer"), detail("f2", "fixer")],
+        )];
+        office.update_sessions(&two, None);
+
+        // Before first advance, 2 -> 1 -> 0 merges into one queued trip.
+        let one = vec![session(
+            "s1",
+            "/proj-a",
+            Some(1),
+            &["fixer"],
+            vec![detail("f2", "fixer")],
+        )];
+        office.update_sessions(&one, None);
+        let zero = vec![session("s1", "/proj-a", Some(1), &[], vec![])];
+        office.update_sessions(&zero, None);
+        assert_eq!(office.reports.queue().len(), 1);
+
+        // Start a fresh 2 -> 1 -> advance -> 0 -> extra task finish sequence.
+        office.reset_reports();
+        office.update_sessions(&two, None);
+        office.update_sessions(&one, None);
+        assert!(!office.advance_reports(0.0, 1.0));
+        assert_eq!(office.report_time(6), Some(0.0));
+        assert!(office.reports.queue().is_empty());
+
+        // 1 -> 0 while in-flight appends exactly one queued follow-up.
+        office.update_sessions(&zero, None);
+        assert_eq!(office.reports.queue().len(), 1);
+
+        // New tasks arrive and finish while still in-flight: must not interrupt or add a 3rd trip.
+        let new_task = vec![session(
+            "s1",
+            "/proj-a",
+            Some(1),
+            &["fixer", "fixer"],
+            vec![detail("f3", "fixer"), detail("f4", "fixer")],
+        )];
+        office.update_sessions(&new_task, None);
+        assert!(!office.advance_reports(2.0, 1.0));
+        assert_eq!(office.report_time(6), Some(2.0));
+        office.update_sessions(&zero, None);
+        assert_eq!(office.reports.queue().len(), 1);
+
+        // First trip ends at 5.0; follow-up starts at 0.0 (no jump-ahead on hitch).
+        assert!(!office.advance_reports(6.0, 1.0));
+        assert_eq!(office.report_time(6), Some(0.0));
+        assert!(office.reports.queue().is_empty());
+
+        // Second trip ends at 11.0.
+        assert!(!office.advance_reports(11.0, 1.0));
+        assert_eq!(office.report_time(6), None);
+        assert!(!office.reports.reserved(6));
+    }
+
+    #[test]
+    fn report_trip_visitor_reservation_overflow_resume_and_release() {
+        let mut office = Office::new();
+        let four = vec![session(
+            "s1",
+            "/proj-a",
+            Some(1),
+            &["v1", "v2", "v3", "v4"],
+            vec![
+                detail("d1", "v1"),
+                detail("d2", "v2"),
+                detail("d3", "v3"),
+                detail("d4", "v4"),
+            ],
+        )];
+        office.update_sessions(&four, None);
+
+        // v2 (seat 8) departs while v5 joins: seat 8 stays reserved with cleared index, v5 overflows.
+        let v2_left_v5_joined = vec![session(
+            "s1",
+            "/proj-a",
+            Some(1),
+            &["v1", "v3", "v4", "v5"],
+            vec![
+                detail("d1", "v1"),
+                detail("d3", "v3"),
+                detail("d4", "v4"),
+                detail("d5", "v5"),
+            ],
+        )];
+        office.update_sessions(&v2_left_v5_joined, None);
+        assert!(office.reports.reserved(RESIDENT_COUNT + 1));
+        assert_eq!(office.visitors()[1].agent.as_deref(), Some("v2"));
+        assert!(!office.visitors()[1].is_active());
+        assert_eq!(office.overflow(), 1);
+
+        // Start trip, then same identity v2 resumes before trip ends: keeps seat 8 and trip.
+        assert!(!office.advance_reports(0.0, 1.0));
+        assert_eq!(office.report_time(RESIDENT_COUNT + 1), Some(0.0));
+        let v2_resumed = vec![session(
+            "s1",
+            "/proj-a",
+            Some(1),
+            &["v1", "v2", "v3", "v4", "v5"],
+            vec![
+                detail("d1", "v1"),
+                detail("d2", "v2"),
+                detail("d3", "v3"),
+                detail("d4", "v4"),
+                detail("d5", "v5"),
+            ],
+        )];
+        office.update_sessions(&v2_resumed, None);
+        assert_eq!(office.visitors()[1].agent.as_deref(), Some("v2"));
+        assert!(office.visitors()[1].is_active());
+        assert_eq!(office.visitors()[1].source_indices, vec![1]);
+        assert_eq!(office.overflow(), 1);
+        assert!(!office.advance_reports(2.5, 1.0));
+        assert_eq!(office.report_time(RESIDENT_COUNT + 1), Some(2.5));
+
+        // Finish trip while v2 is active: reseat keeps v2 in seat 8 and v5 in overflow.
+        assert!(office.advance_reports(5.0, 1.0));
+        office.reseat(&v2_resumed, None);
+        assert_eq!(office.visitors()[1].agent.as_deref(), Some("v2"));
+        assert!(office.visitors()[1].is_active());
+        assert_eq!(office.overflow(), 1);
+
+        // Now v2 departs permanently: reserved until finished, then reseat promotes v5 without observe.
+        office.update_sessions(&v2_left_v5_joined, None);
+        assert!(office.reports.reserved(RESIDENT_COUNT + 1));
+        assert!(!office.visitors()[1].is_active());
+        assert_eq!(office.overflow(), 1);
+
+        assert!(!office.advance_reports(5.0, 1.0));
+        assert_eq!(office.report_time(RESIDENT_COUNT + 1), Some(0.0));
+        assert!(office.advance_reports(10.0, 1.0));
+        assert_eq!(office.report_time(RESIDENT_COUNT + 1), None);
+        assert!(!office.reports.reserved(RESIDENT_COUNT + 1));
+
+        office.reseat(&v2_left_v5_joined, None);
+        assert_eq!(office.visitors()[0].agent.as_deref(), Some("v1"));
+        assert_eq!(office.visitors()[1].agent.as_deref(), Some("v5"));
+        assert_eq!(office.visitors()[2].agent.as_deref(), Some("v3"));
+        assert_eq!(office.visitors()[3].agent.as_deref(), Some("v4"));
+        assert_eq!(office.overflow(), 0);
+    }
+
+    #[test]
+    fn report_trip_fifo_serial_prunes_queue_but_finishes_in_flight() {
+        let mut office = Office::new();
+        let initial = vec![
+            session(
+                "s1",
+                "/proj-a",
+                Some(1),
+                &["fixer", "observer"],
+                vec![detail("f1", "fixer"), detail("o1", "observer")],
+            ),
+            session(
+                "s2",
+                "/proj-b",
+                Some(2),
+                &["acp"],
+                vec![detail("a1", "acp")],
+            ),
+        ];
+        office.update_sessions(&initial, None);
+
+        // Same batch: observer (seat 1) precedes fixer (seat 6).
+        let batch_done = vec![
+            session("s1", "/proj-a", Some(1), &[], vec![]),
+            session("s2", "/proj-b", Some(2), &[], vec![]),
+        ];
+        office.update_sessions(&batch_done, None);
+        assert_eq!(office.reports.queue().len(), 3);
+        assert_eq!(office.reports.queue()[0].seat, 1);
+        assert_eq!(office.reports.queue()[1].seat, 6);
+        assert_eq!(office.reports.queue()[2].seat, RESIDENT_COUNT);
+
+        // Advance starts seat 1; seat 6 waits even during return phase [3.5, 5.0).
+        assert!(!office.advance_reports(0.0, 1.0));
+        assert_eq!(office.report_time(1), Some(0.0));
+        assert_eq!(office.report_time(6), None);
+        assert!(!office.advance_reports(4.0, 1.0));
+        assert_eq!(office.report_time(1), Some(4.0));
+        assert_eq!(office.report_time(6), None);
+
+        // s1 exits while seat 1 is in-flight and seat 6 is queued:
+        // queued seat 6 is pruned, in-flight seat 1 finishes cleanly.
+        let s1_exited = vec![session("s2", "/proj-b", Some(2), &[], vec![])];
+        office.update_sessions(&s1_exited, None);
+        assert_eq!(office.reports.queue().len(), 1);
+        assert_eq!(office.reports.queue()[0].seat, RESIDENT_COUNT);
+        assert_eq!(office.report_time(1), Some(4.0));
+
+        assert!(!office.advance_reports(5.0, 1.0));
+        assert_eq!(office.report_time(1), None);
+        assert_eq!(office.report_time(RESIDENT_COUNT), Some(0.0));
+
+        // s2 exits while visitor seat 7 is in-flight: still finishes and requests reseat.
+        office.update_sessions(&[], None);
+        assert_eq!(office.report_time(RESIDENT_COUNT), Some(0.0));
+        assert!(office.advance_reports(10.0, 1.0));
+        assert_eq!(office.report_time(RESIDENT_COUNT), None);
+        office.reseat(&[], None);
+        assert_eq!(office.visitors()[0].agent, None);
+
+        // reset_reports clears active trip, queue, and baseline.
+        office.update_sessions(&initial, None);
+        office.update_sessions(&batch_done, None);
+        assert!(!office.advance_reports(20.0, 1.0));
+        assert!(office.reports.reserved(1));
+        assert!(office.reports.reserved(6));
+        office.reset_reports();
+        assert_eq!(office.report_time(1), None);
+        assert!(!office.reports.reserved(1));
+        assert!(!office.reports.reserved(6));
+        assert!(office.reports.queue().is_empty());
+    }
+
+    #[test]
+    fn report_trip_detail_enrichment_and_pid_alias_protection() {
+        let mut office = Office::new();
+
+        // Visitor detail enrichment (no detail -> detail, same count) emits no report.
+        let no_detail = vec![session("s1", "/proj-a", Some(1), &["acp"], vec![])];
+        office.update_sessions(&no_detail, None);
+        let enriched = vec![session(
+            "s1",
+            "/proj-a",
+            Some(1),
+            &["acp"],
+            vec![detail("d1", "acp")],
+        )];
+        office.update_sessions(&enriched, None);
+        assert!(office.reports.queue().is_empty());
+        assert!(!office.reports.reserved(RESIDENT_COUNT));
+
+        // Coexisting PIDs with same (cwd, session_id, agent, detail_id) stay isolated.
+        let both_pids = vec![
+            session(
+                "s1",
+                "/proj-a",
+                Some(1),
+                &["acp"],
+                vec![detail("d1", "acp")],
+            ),
+            session(
+                "s1",
+                "/proj-a",
+                Some(2),
+                &["acp"],
+                vec![detail("d1", "acp")],
+            ),
+        ];
+        office.update_sessions(&both_pids, None);
+        assert!(office.visitors()[0].is_active());
+        assert!(office.visitors()[1].is_active());
+
+        // Only PID 1 drops acp: only seat 7 reports/reserves; PID 2 keeps seat 8.
+        let pid1_dropped = vec![
+            session("s1", "/proj-a", Some(1), &[], vec![]),
+            session(
+                "s1",
+                "/proj-a",
+                Some(2),
+                &["acp"],
+                vec![detail("d1", "acp")],
+            ),
+        ];
+        office.update_sessions(&pid1_dropped, None);
+        assert!(office.reports.reserved(RESIDENT_COUNT));
+        assert!(!office.reports.reserved(RESIDENT_COUNT + 1));
+        assert!(office.visitors()[1].is_active());
+
+        // Start seat 7 in-flight, then PID 1 restarts as PID 3 with the same detail_id.
+        // PID 3 must skip reserved seat 7 instead of aliasing PID 1's reporting seat.
+        assert!(!office.advance_reports(0.0, 1.0));
+        let pid3_started = vec![
+            session(
+                "s1",
+                "/proj-a",
+                Some(3),
+                &["acp"],
+                vec![detail("d1", "acp")],
+            ),
+            session(
+                "s1",
+                "/proj-a",
+                Some(2),
+                &["acp"],
+                vec![detail("d1", "acp")],
+            ),
+        ];
+        office.update_sessions(&pid3_started, None);
+        assert!(office.reports.reserved(RESIDENT_COUNT));
+        assert!(!office.visitors()[0].is_active());
+        assert!(office.visitors()[1].is_active());
+        assert!(office.visitors()[2].is_active());
+
+        // Finish seat 7 and reseat: seat 7 releases while PID 2 and PID 3 keep seats 8 and 9.
+        assert!(office.advance_reports(5.0, 1.0));
+        office.reseat(&pid3_started, None);
+        assert_eq!(office.visitors()[0].agent, None);
+        assert!(office.visitors()[1].is_active());
+        assert!(office.visitors()[2].is_active());
     }
 }

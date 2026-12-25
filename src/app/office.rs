@@ -20,17 +20,18 @@ pub(super) const RESIDENT_AGENTS: [&str; RESIDENT_COUNT] = [
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum VisitorIdentity {
+enum VisitorIdentity {
     Detail(String),
     Occurrence(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct VisitorKey {
-    pub(super) publisher_session_id: String,
-    pub(super) publisher_cwd: String,
-    pub(super) agent: String,
-    pub(super) identity: VisitorIdentity,
+struct VisitorKey {
+    publisher_session_id: String,
+    publisher_cwd: String,
+    publisher_pid: Option<u32>,
+    agent: String,
+    identity: VisitorIdentity,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,7 +62,7 @@ impl Seat {
         !self.source_indices.is_empty()
     }
 
-    pub(super) fn visitor_key(&self) -> Option<&VisitorKey> {
+    fn visitor_key(&self) -> Option<&VisitorKey> {
         self.visitor_key.as_ref()
     }
 }
@@ -85,7 +86,7 @@ struct IncomingVisitor {
     key: VisitorKey,
 }
 
-pub(super) fn resident_seat_index(agent: &str) -> Option<usize> {
+fn resident_seat_index(agent: &str) -> Option<usize> {
     let normalized = if agent == "councillor" || agent.starts_with("councillor-") {
         "council"
     } else {
@@ -107,7 +108,7 @@ pub(super) fn matching_detail(
         .filter(|detail| detail.agent == *agent)
 }
 
-pub(super) fn visitor_key(
+fn visitor_key(
     session: &SessionInfo,
     source_index: usize,
     agent: &str,
@@ -126,6 +127,7 @@ pub(super) fn visitor_key(
     VisitorKey {
         publisher_session_id: session.session_id.clone(),
         publisher_cwd: session.cwd.clone(),
+        publisher_pid: session.pid,
         agent: agent.to_string(),
         identity,
     }
@@ -150,7 +152,10 @@ impl Office {
     pub(super) fn update_sessions(&mut self, sessions: &[SessionInfo], project: Option<&str>) {
         // Observe departures against the previous seating before reseating visitors.
         self.reports.observe(sessions, project, &self.seats);
+        self.reseat(sessions, project);
+    }
 
+    pub(super) fn reseat(&mut self, sessions: &[SessionInfo], project: Option<&str>) {
         for seat in &mut self.seats[..RESIDENT_COUNT] {
             seat.source_indices.clear();
         }
@@ -181,9 +186,10 @@ impl Office {
             }
         }
 
-        // Reserve surviving visitor seats before placing newcomers in free slots.
+        // Reserve surviving and reporting visitor seats before placing newcomers in free slots.
         let mut claimed = vec![false; incoming_visitors.len()];
-        for seat in &mut self.seats[RESIDENT_COUNT..] {
+        for (offset, seat) in self.seats[RESIDENT_COUNT..].iter_mut().enumerate() {
+            let seat_index = RESIDENT_COUNT + offset;
             let Some(existing_key) = seat.visitor_key.as_ref() else {
                 *seat = Seat::empty_visitor();
                 continue;
@@ -196,6 +202,9 @@ impl Office {
                 claimed[idx] = true;
                 seat.source_indices.clear();
                 seat.source_indices.push(visitor.source_index);
+            } else if self.reports.reserved(seat_index) {
+                // Keep departing guest identity so newcomers skip this seat until it returns.
+                seat.source_indices.clear();
             } else {
                 *seat = Seat::empty_visitor();
             }
@@ -206,9 +215,13 @@ impl Office {
             if claimed[idx] {
                 continue;
             }
-            if let Some(seat) = self.seats[RESIDENT_COUNT..]
-                .iter_mut()
-                .find(|seat| !seat.is_active())
+            if let Some((_, seat)) =
+                self.seats[RESIDENT_COUNT..]
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(offset, seat)| {
+                        !seat.is_active() && !self.reports.reserved(RESIDENT_COUNT + *offset)
+                    })
             {
                 seat.agent = Some(visitor.agent);
                 seat.source_indices.clear();
@@ -218,6 +231,18 @@ impl Office {
                 self.overflow += 1;
             }
         }
+    }
+
+    pub(super) fn advance_reports(&mut self, now: f64, speed: f32) -> bool {
+        self.reports.advance(now, speed)
+    }
+
+    pub(super) fn report_time(&self, seat: usize) -> Option<f64> {
+        self.reports.report_time(seat)
+    }
+
+    pub(super) fn reset_reports(&mut self) {
+        self.reports.reset();
     }
 
     pub(super) fn source(&self, index: usize) -> Option<(usize, usize)> {
@@ -482,10 +507,12 @@ mod tests {
             Some("id-b")
         );
 
-        // When id-a leaves, id-b must stay in seat 1 rather than falling back to seat 0.
+        // When id-a leaves, id-b stays in seat 1 and seat 0 remains reserved until the trip ends.
         let survivor_only = make_session("s1", "/proj-a", &["acp"], vec![detail("id-b", "acp")]);
         office.update(&survivor_only);
         assert!(!office.visitors()[0].is_active());
+        assert_eq!(office.visitors()[0].agent.as_deref(), Some("acp"));
+        assert!(office.reports.reserved(RESIDENT_COUNT));
         assert_eq!(office.visitors()[1].agent.as_deref(), Some("acp"));
         assert_eq!(office.visitors()[1].source_indices, vec![0]);
         assert_eq!(
@@ -493,6 +520,14 @@ mod tests {
             1
         );
         assert_eq!(office.overflow(), 0);
+
+        assert!(!office.advance_reports(0.0, 1.0));
+        assert!(office.advance_reports(5.0, 1.0));
+        office.reseat(std::slice::from_ref(&survivor_only), None);
+        assert!(!office.reports.reserved(RESIDENT_COUNT));
+        assert_eq!(office.visitors()[0].agent, None);
+        assert_eq!(office.visitors()[1].agent.as_deref(), Some("acp"));
+        assert_eq!(office.visitors()[1].source_indices, vec![0]);
     }
 
     #[test]
@@ -547,14 +582,25 @@ mod tests {
         );
         office.update(&second);
 
-        // First "guest" occurrence survives in seat 0, second occurrence left, "solo" stays in seat 2.
+        // First "guest" occurrence survives in seat 0, second occurrence is reserved until trip ends,
+        // and "solo" stays in seat 2.
         assert_eq!(office.visitors()[0].agent.as_deref(), Some("guest"));
         assert_eq!(office.visitors()[0].source_indices, vec![1]);
         assert!(!office.visitors()[1].is_active());
+        assert_eq!(office.visitors()[1].agent.as_deref(), Some("guest"));
+        assert!(office.reports.reserved(RESIDENT_COUNT + 1));
         assert_eq!(office.visitors()[2].agent.as_deref(), Some("solo"));
         assert_eq!(office.visitors()[2].source_indices, vec![2]);
         assert_eq!(office.residents()[6].source_indices, vec![0]);
         assert_eq!(office.overflow(), 0);
+
+        assert!(!office.advance_reports(0.0, 1.0));
+        assert!(office.advance_reports(5.0, 1.0));
+        office.reseat(std::slice::from_ref(&second), None);
+        assert!(!office.reports.reserved(RESIDENT_COUNT + 1));
+        assert_eq!(office.visitors()[1].agent, None);
+        assert_eq!(office.visitors()[0].agent.as_deref(), Some("guest"));
+        assert_eq!(office.visitors()[2].agent.as_deref(), Some("solo"));
     }
 
     #[test]
@@ -607,7 +653,7 @@ mod tests {
     }
 
     #[test]
-    fn leaving_visitor_frees_its_seat_without_shifting_survivors() {
+    fn leaving_visitor_reserves_its_seat_until_release_without_shifting_survivors() {
         let mut office = Office::new();
         office.update(&make_session(
             "s1",
@@ -616,17 +662,32 @@ mod tests {
             vec![detail("c1", "v1"), detail("c2", "v2"), detail("c3", "v3")],
         ));
 
-        office.update(&make_session(
+        let after = make_session(
             "s1",
             "/proj-a",
             &["v1", "v3", "v4"],
             vec![detail("c1", "v1"), detail("c3", "v3"), detail("c4", "v4")],
-        ));
+        );
+        office.update(&after);
 
+        // Seat 1 stays reserved for v2 with stale index cleared; v4 skips to free seat 3.
         assert_eq!(office.visitors()[0].agent.as_deref(), Some("v1"));
-        assert_eq!(office.visitors()[1].agent.as_deref(), Some("v4"));
+        assert_eq!(office.visitors()[1].agent.as_deref(), Some("v2"));
+        assert!(!office.visitors()[1].is_active());
+        assert!(office.reports.reserved(RESIDENT_COUNT + 1));
         assert_eq!(office.visitors()[2].agent.as_deref(), Some("v3"));
-        assert!(!office.visitors()[3].is_active());
+        assert_eq!(office.visitors()[3].agent.as_deref(), Some("v4"));
+        assert_eq!(office.overflow(), 0);
+
+        // Advancing past trip end releases seat 1 while v1, v3, v4 stay in their seats.
+        assert!(!office.advance_reports(0.0, 1.0));
+        assert!(office.advance_reports(5.0, 1.0));
+        office.reseat(std::slice::from_ref(&after), None);
+        assert!(!office.reports.reserved(RESIDENT_COUNT + 1));
+        assert_eq!(office.visitors()[0].agent.as_deref(), Some("v1"));
+        assert_eq!(office.visitors()[1].agent, None);
+        assert_eq!(office.visitors()[2].agent.as_deref(), Some("v3"));
+        assert_eq!(office.visitors()[3].agent.as_deref(), Some("v4"));
         assert_eq!(office.overflow(), 0);
     }
 
