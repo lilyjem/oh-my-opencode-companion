@@ -756,6 +756,7 @@ impl CompanionApp {
 
         let rx = start_watcher(state_path.clone());
 
+        fonts::install_cjk_fallback(&cc.egui_ctx);
         let office_art = office::art::Art::load(&cc.egui_ctx);
         let office_reports_enabled = office_art
             .as_ref()
@@ -2210,6 +2211,7 @@ fn is_pid_alive(_pid: u32) -> bool {
     true
 }
 
+mod fonts;
 mod office;
 mod office_scope;
 mod office_view;

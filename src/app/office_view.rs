@@ -26,6 +26,139 @@ const HEAD_ANCHORS: [[f32; 2]; SEAT_COUNT] = [
 const HEAD_HALF_BASE: f32 = 38.0;
 const ORCHESTRATOR_HEAD_HALF_BASE: f32 = 80.0;
 
+const SEAT_LABELS_ZH: [&str; SEAT_COUNT] = [
+    "主控",   // 0: orchestrator
+    "观察者", // 1: observer
+    "议会",   // 2: council
+    "先知",   // 3: oracle
+    "设计师", // 4: designer
+    "探索者", // 5: explorer
+    "修复者", // 6: fixer
+    "外援1",  // 7: acp1
+    "外援2",  // 8: acp2
+    "外援3",  // 9: acp3
+    "外援4",  // 10: acp4
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BadgeAlign {
+    Center,
+    RightEdge,
+    LeftEdge,
+}
+
+pub(super) fn seat_chinese_name(seat_index: usize) -> &'static str {
+    SEAT_LABELS_ZH[seat_index]
+}
+
+fn seat_badge_align(seat_index: usize) -> BadgeAlign {
+    match seat_index {
+        0 | 3 | 10 => BadgeAlign::Center,
+        6 => BadgeAlign::LeftEdge,
+        _ => BadgeAlign::RightEdge,
+    }
+}
+
+fn overhead_badge_rect(
+    canvas: egui::Rect,
+    seat_index: usize,
+    pill_size: egui::Vec2,
+    pointer_h: f32,
+) -> (egui::Rect, f32) {
+    let head = head_rect(canvas, seat_index);
+    let scale = canvas.width() / BASE_SIZE[0] as f32;
+    let raw_x = match seat_badge_align(seat_index) {
+        BadgeAlign::Center => head.center().x - pill_size.x * 0.5,
+        BadgeAlign::RightEdge => head.right() - pill_size.x,
+        BadgeAlign::LeftEdge => head.left() + 8.0 * scale,
+    };
+    let raw_y = head.top() - pointer_h - pill_size.y;
+    let min_x = canvas.left() + 2.0;
+    let max_x = (canvas.right() - 2.0 - pill_size.x).max(min_x);
+    let min_y = canvas.top() + 2.0;
+    let max_y = (canvas.bottom() - 2.0 - pill_size.y).max(min_y);
+    let pill = egui::Rect::from_min_size(
+        egui::pos2(raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y)),
+        pill_size,
+    );
+    let pointer_x = head.center().x.clamp(pill.left() + 3.5, pill.right() - 3.5);
+    (pill, pointer_x)
+}
+
+struct BadgeLayout {
+    pill: egui::Rect,
+    pointer_x: f32,
+    pointer_h: f32,
+    pointer_half_w: f32,
+    pad_x: f32,
+    dot_r: f32,
+    dot_gap: f32,
+    count_gap: f32,
+    accent: egui::Color32,
+    name_galley: std::sync::Arc<egui::Galley>,
+    count_galley: Option<std::sync::Arc<egui::Galley>>,
+}
+
+fn layout_overhead_badge(
+    painter: &egui::Painter,
+    canvas: egui::Rect,
+    seat_index: usize,
+    count: usize,
+    current_size: f32,
+) -> BadgeLayout {
+    let font_size = (current_size * 0.075).clamp(7.0, 13.5);
+    let font = egui::FontId::proportional(font_size);
+    let accent = match count {
+        1 => egui::Color32::from_rgb(245, 190, 75),
+        2 => egui::Color32::from_rgb(255, 219, 111),
+        3 => egui::Color32::from_rgb(255, 169, 86),
+        _ => egui::Color32::from_rgb(255, 129, 112),
+    };
+    let text_color = egui::Color32::from_rgb(255, 247, 234);
+    let name_galley = painter.layout_no_wrap(
+        seat_chinese_name(seat_index).to_string(),
+        font.clone(),
+        text_color,
+    );
+    let count_galley =
+        (count > 1).then(|| painter.layout_no_wrap(format!("×{count}"), font, accent));
+
+    let pad_x = (current_size * 0.028).clamp(2.5, 5.0);
+    let pad_y = (current_size * 0.01).clamp(0.8, 2.0);
+    let pointer_h = (current_size * 0.02).clamp(1.5, 3.0);
+    let pointer_half_w = (pointer_h * 0.9).clamp(1.5, 2.8);
+    let dot_r = (current_size * 0.015).clamp(1.3, 2.2);
+    let dot_gap = (current_size * 0.02).clamp(1.8, 3.2);
+    let count_gap = (current_size * 0.018).clamp(1.8, 3.0);
+
+    let mut content_w = name_galley.size().x;
+    if let Some(cg) = &count_galley {
+        content_w += count_gap + cg.size().x;
+    } else {
+        content_w += dot_r * 2.0 + dot_gap;
+    }
+    let content_h = name_galley
+        .size()
+        .y
+        .max(count_galley.as_ref().map_or(0.0, |g| g.size().y));
+    let pill_size = egui::vec2(content_w + pad_x * 2.0, content_h + pad_y * 2.0);
+    let (pill, pointer_x) = overhead_badge_rect(canvas, seat_index, pill_size, pointer_h);
+
+    BadgeLayout {
+        pill,
+        pointer_x,
+        pointer_h,
+        pointer_half_w,
+        pad_x,
+        dot_r,
+        dot_gap,
+        count_gap,
+        accent,
+        name_galley,
+        count_galley,
+    }
+}
+
 fn head_half_base(seat_index: usize) -> f32 {
     if seat_index == 0 {
         ORCHESTRATOR_HEAD_HALF_BASE
@@ -173,35 +306,16 @@ pub(super) fn render_office_session(
         draw_replacements(DRAW_ORDER.len());
 
         // Draw cues after every sprite so overlapping crops cannot hide them.
-        // Each dot sits just above-right of its head anchor.
+        // Idle residents keep a subtle hollow ring; working seats show a compact Chinese nameplate.
         let radius = (canvas.width() * 0.009).clamp(2.0, 4.0);
-        for (seat_index, seat) in seats.iter().enumerate() {
+        for &seat_index in &DRAW_ORDER {
+            let seat = &seats[seat_index];
             if seat.agent.is_none() {
                 continue;
             }
-            let marker = head_marker(canvas, seat_index);
-            let count = seat.source_indices.len();
-            if count > 1 {
-                let color = match count {
-                    2 => egui::Color32::from_rgb(255, 219, 111),
-                    3 => egui::Color32::from_rgb(255, 169, 86),
-                    _ => egui::Color32::from_rgb(255, 129, 112),
-                };
-                let font = egui::FontId::proportional((current_size * 0.08).clamp(9.0, 13.0));
-                let label = painter.layout_no_wrap(format!("×{count}"), font, color);
-                let rect = egui::Rect::from_center_size(marker, label.size());
-                painter.rect_filled(
-                    rect.expand2(egui::vec2(2.0, 0.5)),
-                    4.0,
-                    egui::Color32::from_rgb(67, 45, 38),
-                );
-                painter.galley(rect.min, label, color);
-                continue;
-            }
-            painter.circle_filled(marker, radius + 1.0, egui::Color32::from_black_alpha(150));
-            if seat.is_active() {
-                painter.circle_filled(marker, radius, egui::Color32::from_rgb(245, 190, 75));
-            } else {
+            if !seat.is_active() {
+                let marker = head_marker(canvas, seat_index);
+                painter.circle_filled(marker, radius + 1.0, egui::Color32::from_black_alpha(150));
                 painter.circle_stroke(
                     marker,
                     radius,
@@ -210,6 +324,67 @@ pub(super) fn render_office_session(
                         egui::Color32::from_rgba_unmultiplied(205, 210, 218, 160),
                     ),
                 );
+                continue;
+            }
+
+            let count = seat.source_indices.len();
+            let badge = layout_overhead_badge(painter, canvas, seat_index, count, current_size);
+            let rounding = (badge.pill.height() * 0.42).clamp(3.0, 5.5);
+            let bg = egui::Color32::from_rgba_unmultiplied(54, 37, 31, 228);
+            let stroke = egui::Stroke::new(
+                0.75_f32,
+                egui::Color32::from_rgba_unmultiplied(
+                    badge.accent.r(),
+                    badge.accent.g(),
+                    badge.accent.b(),
+                    185,
+                ),
+            );
+            painter.rect_filled(
+                badge.pill.translate(egui::vec2(0.0, 1.0)),
+                rounding,
+                egui::Color32::from_black_alpha(75),
+            );
+            painter.rect(badge.pill, rounding, bg, stroke);
+            painter.add(egui::epaint::Shape::convex_polygon(
+                vec![
+                    egui::pos2(
+                        badge.pointer_x - badge.pointer_half_w,
+                        badge.pill.bottom() - 0.5,
+                    ),
+                    egui::pos2(
+                        badge.pointer_x + badge.pointer_half_w,
+                        badge.pill.bottom() - 0.5,
+                    ),
+                    egui::pos2(badge.pointer_x, badge.pill.bottom() + badge.pointer_h),
+                ],
+                bg,
+                egui::Stroke::NONE,
+            ));
+
+            let mut cursor_x = badge.pill.left() + badge.pad_x;
+            let center_y = badge.pill.center().y;
+            if badge.count_galley.is_none() {
+                painter.circle_filled(
+                    egui::pos2(cursor_x + badge.dot_r, center_y),
+                    badge.dot_r,
+                    badge.accent,
+                );
+                cursor_x += badge.dot_r * 2.0 + badge.dot_gap;
+            }
+            let name_pos = egui::pos2(cursor_x, center_y - badge.name_galley.size().y * 0.5);
+            let name_w = badge.name_galley.size().x;
+            painter.galley(
+                name_pos,
+                badge.name_galley,
+                egui::Color32::from_rgb(255, 247, 234),
+            );
+            if let Some(count_galley) = badge.count_galley {
+                let count_pos = egui::pos2(
+                    cursor_x + name_w + badge.count_gap,
+                    center_y - count_galley.size().y * 0.5,
+                );
+                painter.galley(count_pos, count_galley, badge.accent);
             }
         }
     }
@@ -604,6 +779,7 @@ mod tests {
         office.update_sessions(&four, None);
         assert!(!office.advance_reports(2.5, 1.0));
         let (meshes, texts, canvas) = render_frame(&ctx, &four, &office, &art, 0.3);
+        assert!(texts.iter().any(|t| t == "修复者"), "texts={texts:?}");
         assert!(texts.iter().any(|t| t == "×4"), "texts={texts:?}");
         assert!(
             texts.iter().any(|t| t.contains("Needs input: proj · s1")),
@@ -619,6 +795,10 @@ mod tests {
         assert_eq!(office.report_time(6), None);
         let (after_meshes, after_texts, after_canvas) =
             render_frame(&ctx, &four, &office, &art, 0.3);
+        assert!(
+            after_texts.iter().any(|t| t == "修复者"),
+            "after_texts={after_texts:?}"
+        );
         assert!(after_texts.iter().any(|t| t == "×4"));
         let fixer_expected = art.sheets()[6].frame(0.3, 1.0, 4);
         assert!(after_meshes
@@ -777,6 +957,135 @@ mod tests {
                 1,
                 "{label}: only reporter should draw from atlas"
             );
+        }
+    }
+
+    #[test]
+    fn seat_chinese_names_cover_all_eleven_seats() {
+        let expected = [
+            "主控",
+            "观察者",
+            "议会",
+            "先知",
+            "设计师",
+            "探索者",
+            "修复者",
+            "外援1",
+            "外援2",
+            "外援3",
+            "外援4",
+        ];
+        for (seat_index, name) in expected.iter().enumerate() {
+            assert_eq!(super::seat_chinese_name(seat_index), *name);
+        }
+    }
+
+    #[test]
+    fn working_seats_show_chinese_nameplate_and_idle_seats_do_not() {
+        let ctx = eframe::egui::Context::default();
+        super::super::fonts::install_cjk_fallback(&ctx);
+        let art = super::Art::load(&ctx).expect("load embedded office art");
+        let sessions = vec![test_session(
+            "s1",
+            "busy",
+            &["orchestrator", "fixer", "fixer", "fixer", "acp1"],
+            &["o1", "f1", "f2", "f3", "v1"],
+        )];
+        let mut office = super::Office::new();
+        office.update_sessions(&sessions, None);
+
+        let (_, texts, _) = render_frame(&ctx, &sessions, &office, &art, 0.3);
+        for expected in ["主控", "修复者", "×3", "外援1"] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "missing {expected} in {texts:?}"
+            );
+        }
+        for idle in [
+            "观察者",
+            "议会",
+            "先知",
+            "设计师",
+            "探索者",
+            "外援2",
+            "外援3",
+            "外援4",
+        ] {
+            assert!(
+                !texts.iter().any(|t| t == idle),
+                "idle seat label {idle} should not render in {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overhead_badges_stay_inside_canvas_and_avoid_overlap_for_all_active_seats() {
+        let ctx = eframe::egui::Context::default();
+        super::super::fonts::install_cjk_fallback(&ctx);
+
+        let cases = [
+            ("all-one", [1usize; SEAT_COUNT]),
+            ("mixed", [1, 2, 1, 4, 2, 3, 4, 1, 1, 1, 1]),
+        ];
+        let sizes = [
+            (120.0_f32, 360.0_f32, 288.0_f32),
+            (160.0_f32, 480.0_f32, 384.0_f32),
+            (200.0_f32, 600.0_f32, 480.0_f32),
+        ];
+
+        for (case_name, counts) in cases {
+            for (current_size, win_w, win_h) in sizes {
+                let raw = eframe::egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(win_w, win_h))),
+                    ..Default::default()
+                };
+                let canvas = super::surface_rect(win_w, win_h);
+                let mut pills: Vec<(usize, Rect)> = Vec::new();
+                let _ = ctx.run(raw, |ctx| {
+                    eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                        let painter = ui.painter();
+                        for (seat_index, &count) in counts.iter().enumerate() {
+                            let layout = super::layout_overhead_badge(
+                                painter,
+                                canvas,
+                                seat_index,
+                                count,
+                                current_size,
+                            );
+                            pills.push((seat_index, layout.pill));
+                        }
+                    });
+                });
+
+                for &(seat_index, pill) in &pills {
+                    assert!(
+                        canvas.contains_rect(pill),
+                        "{case_name} size={current_size} seat={seat_index} pill={pill:?} outside canvas={canvas:?}"
+                    );
+                    for other_seat in 0..SEAT_COUNT {
+                        if other_seat == seat_index {
+                            continue;
+                        }
+                        let other_head = head_rect(canvas, other_seat);
+                        assert!(
+                            !pill.intersects(other_head),
+                            "{case_name} size={current_size} seat={seat_index} pill={pill:?} overlaps head={other_seat} {other_head:?}"
+                        );
+                    }
+                }
+                for i in 0..pills.len() {
+                    for j in (i + 1)..pills.len() {
+                        assert!(
+                            !pills[i].1.intersects(pills[j].1),
+                            "{case_name} size={current_size} seat={} pill={:?} overlaps seat={} pill={:?}",
+                            pills[i].0,
+                            pills[i].1,
+                            pills[j].0,
+                            pills[j].1
+                        );
+                    }
+                }
+            }
         }
     }
 }
