@@ -8,23 +8,23 @@ use super::{
 };
 use crate::state::SessionInfo;
 
-// Head positions in seat order on the 900x720 base canvas. Crops include
+// Head positions in seat order on the 1500x1200 base canvas. Crops include
 // shadows and neighboring furniture, so cues and hit boxes use these anchors.
 const HEAD_ANCHORS: [[f32; 2]; SEAT_COUNT] = [
-    [595.0, 211.0], // orchestrator
-    [353.0, 300.0], // observer
-    [418.0, 275.0], // council
-    [457.0, 220.0], // oracle
-    [548.0, 379.0], // designer
-    [617.0, 343.0], // explorer
-    [650.0, 295.0], // fixer
-    [238.0, 418.0], // acp1
-    [417.0, 490.0], // acp2
-    [286.0, 379.0], // acp3
-    [465.0, 447.0], // acp4
+    [999.5, 328.7],  // orchestrator
+    [616.7, 510.1],  // observer
+    [700.6, 440.4],  // council
+    [784.6, 370.9],  // oracle
+    [943.9, 633.5],  // designer
+    [1027.9, 564.1], // explorer
+    [1111.6, 494.5], // fixer
+    [415.3, 706.3],  // acp1
+    [692.8, 810.9],  // acp2
+    [494.7, 640.5],  // acp3
+    [772.4, 745.0],  // acp4
 ];
-const HEAD_HALF_BASE: f32 = 23.0;
-const ORCHESTRATOR_HEAD_HALF_BASE: f32 = 48.0;
+const HEAD_HALF_BASE: f32 = 38.0;
+const ORCHESTRATOR_HEAD_HALF_BASE: f32 = 80.0;
 
 fn head_half_base(seat_index: usize) -> f32 {
     if seat_index == 0 {
@@ -292,7 +292,10 @@ mod tests {
 
     #[test]
     fn head_boxes_and_markers_follow_base_anchors_without_overlap() {
-        let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 720.0));
+        let full = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(super::BASE_SIZE[0] as f32, super::BASE_SIZE[1] as f32),
+        );
         let mut rects: Vec<Rect> = Vec::new();
         for index in 0..SEAT_COUNT {
             let rect = head_rect(full, index);
@@ -315,15 +318,15 @@ mod tests {
             rects.push(rect);
         }
         assert!(rects[0].width() > rects[1].width());
-        assert_eq!(head_half_base(0), 48.0);
-        assert_eq!(head_half_base(1), 23.0);
+        assert_eq!(head_half_base(0), 80.0);
+        assert_eq!(head_half_base(1), 38.0);
     }
 
     #[test]
     fn head_boxes_scale_with_the_office_canvas() {
         for &width in &[240.0_f32, 360.0, 480.0, 600.0] {
             let canvas = Rect::from_min_size(pos2(10.0, 20.0), vec2(width, width * 4.0 / 5.0));
-            let scale = width / 900.0;
+            let scale = width / super::BASE_SIZE[0] as f32;
             for index in 0..SEAT_COUNT {
                 let rect = head_rect(canvas, index);
                 let anchor = HEAD_ANCHORS[index];
@@ -542,7 +545,16 @@ mod tests {
 
                 let lead_tex = art.sheets()[0].frame(0.3, 1.0, 0).texture_id;
                 let seat_tex = art.sheets()[seat].frame(0.3, 1.0, 0).texture_id;
-                let lead_report_tex = art.report_frame(0, 0.0, canvas).unwrap().0.texture_id;
+                let report_tex_ids: std::collections::HashSet<_> = (0..60)
+                    .filter_map(|idx| {
+                        art.report_frame_at(seat, idx, canvas)
+                            .map(|(f, _, _)| f.texture_id)
+                    })
+                    .chain((0..18).filter_map(|idx| {
+                        art.report_frame_at(0, idx, canvas)
+                            .map(|(f, _, _)| f.texture_id)
+                    }))
+                    .collect();
                 let in_handover = (2.0..3.5).contains(&elapsed);
                 assert_eq!(
                     meshes.iter().any(|(id, _, _)| *id == lead_tex),
@@ -555,7 +567,7 @@ mod tests {
                 );
                 let report_draws = meshes
                     .iter()
-                    .filter(|(id, _, _)| *id == lead_report_tex)
+                    .filter(|(id, _, _)| report_tex_ids.contains(id))
                     .count();
                 assert_eq!(
                     report_draws,
@@ -658,13 +670,17 @@ mod tests {
         let meta: serde_json::Value =
             serde_json::from_slice(include_bytes!("../../animations/office/report/frames.json"))
                 .unwrap();
-        let page = image::load_from_memory_with_format(
-            include_bytes!("../../animations/office/report/page_000.png"),
-            image::ImageFormat::Png,
-        )
-        .unwrap();
-        let (pw, ph) = (page.width() as f32, page.height() as f32);
+        let page_sizes: Vec<(f32, f32)> = super::super::office::art::REPORT_PAGES
+            .iter()
+            .map(|(name, bytes)| {
+                let page = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+                    .unwrap_or_else(|err| panic!("decode {name}: {err}"));
+                (page.width() as f32, page.height() as f32)
+            })
+            .collect();
         let entry_uv = |entry: &serde_json::Value| {
+            let page_idx = entry["page"].as_u64().unwrap() as usize;
+            let (pw, ph) = page_sizes[page_idx];
             let src = entry["src"].as_array().unwrap();
             let sx = src[0].as_f64().unwrap() as f32;
             let sy = src[1].as_f64().unwrap() as f32;
@@ -681,15 +697,20 @@ mod tests {
         let seat_entries = meta["seats"]["6"].as_array().unwrap();
         let lead_entries = meta["lead"].as_array().unwrap();
         let lead_sheet_tex = art.sheets()[0].frame(0.3, 1.0, 0).texture_id;
-        let report_tex = art
-            .report_frame(
-                0,
-                0.0,
-                Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 720.0)),
-            )
-            .unwrap()
-            .0
-            .texture_id;
+        let full_canvas = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(super::BASE_SIZE[0] as f32, super::BASE_SIZE[1] as f32),
+        );
+        let report_tex_ids: std::collections::HashSet<_> = (0..60)
+            .filter_map(|idx| {
+                art.report_frame_at(6, idx, full_canvas)
+                    .map(|(f, _, _)| f.texture_id)
+            })
+            .chain((0..18).filter_map(|idx| {
+                art.report_frame_at(0, idx, full_canvas)
+                    .map(|(f, _, _)| f.texture_id)
+            }))
+            .collect();
 
         let mut timestamps: Vec<(String, f64, usize)> = (24..42)
             .map(|k| (format!("{k}/12"), k as f64 / 12.0, k))
@@ -715,7 +736,7 @@ mod tests {
             );
             let drawn_reports: Vec<_> = meshes
                 .iter()
-                .filter(|(id, _, _)| *id == report_tex)
+                .filter(|(id, _, _)| report_tex_ids.contains(id))
                 .copied()
                 .collect();
             assert_eq!(drawn_reports.len(), 2, "{label}: expected lead + seat");
@@ -749,7 +770,10 @@ mod tests {
                 "{label}: lead original sprite must be visible"
             );
             assert_eq!(
-                meshes.iter().filter(|(id, _, _)| *id == report_tex).count(),
+                meshes
+                    .iter()
+                    .filter(|(id, _, _)| report_tex_ids.contains(id))
+                    .count(),
                 1,
                 "{label}: only reporter should draw from atlas"
             );

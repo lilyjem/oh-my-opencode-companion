@@ -8,7 +8,7 @@ use crate::gifs::AnimationFrame;
 use super::SEAT_COUNT;
 pub(in crate::app) const DRAW_ORDER: [usize; SEAT_COUNT] = [3, 0, 2, 6, 1, 5, 4, 9, 7, 10, 8];
 
-pub(in crate::app) const BASE_SIZE: [u32; 2] = [900, 720];
+pub(in crate::app) const BASE_SIZE: [u32; 2] = [1500, 1200];
 const SHEET_COLS: usize = 5;
 const VISITOR_ROWS: usize = 2;
 const RESIDENT_ROWS: usize = 5;
@@ -18,66 +18,92 @@ const REPORT_FPS: u32 = 12;
 const REPORT_SEAT_FRAMES: usize = 60;
 const REPORT_LEAD_FRAMES: usize = 18;
 const REPORT_META_BYTES: &[u8] = include_bytes!("../../../animations/office/report/frames.json");
-const REPORT_PAGES: &[(&str, &[u8])] = &[(
-    "page_000.png",
-    include_bytes!("../../../animations/office/report/page_000.png"),
-)];
+#[cfg(test)]
+pub(in crate::app) const REPORT_PAGES: &[(&str, &[u8])] = &[
+    (
+        "page_000.png",
+        include_bytes!("../../../animations/office/report/page_000.png"),
+    ),
+    (
+        "page_001.png",
+        include_bytes!("../../../animations/office/report/page_001.png"),
+    ),
+    (
+        "page_002.png",
+        include_bytes!("../../../animations/office/report/page_002.png"),
+    ),
+];
+#[cfg(not(test))]
+const REPORT_PAGES: &[(&str, &[u8])] = &[
+    (
+        "page_000.png",
+        include_bytes!("../../../animations/office/report/page_000.png"),
+    ),
+    (
+        "page_001.png",
+        include_bytes!("../../../animations/office/report/page_001.png"),
+    ),
+    (
+        "page_002.png",
+        include_bytes!("../../../animations/office/report/page_002.png"),
+    ),
+];
 
 const BASE_BYTES: &[u8] = include_bytes!("../../../animations/office/office-base.png");
 const SEATS: [SeatSpec<'static>; SEAT_COUNT] = [
     SeatSpec {
         name: "orchestrator",
-        draw_rect: [447, 80, 278, 230],
+        draw_rect: [876, 242, 207, 265],
         bytes: include_bytes!("../../../animations/office/sheets/role_orchestrator.png"),
     },
     SeatSpec {
         name: "observer",
-        draw_rect: [295, 258, 119, 99],
+        draw_rect: [520, 460, 151, 127],
         bytes: include_bytes!("../../../animations/office/sheets/role_observer.png"),
     },
     SeatSpec {
         name: "council",
-        draw_rect: [355, 201, 122, 122],
+        draw_rect: [604, 383, 152, 134],
         bytes: include_bytes!("../../../animations/office/sheets/role_council.png"),
     },
     SeatSpec {
         name: "oracle",
-        draw_rect: [370, 167, 137, 106],
+        draw_rect: [688, 312, 152, 135],
         bytes: include_bytes!("../../../animations/office/sheets/role_oracle.png"),
     },
     SeatSpec {
         name: "designer",
-        draw_rect: [493, 344, 159, 114],
+        draw_rect: [849, 585, 149, 125],
         bytes: include_bytes!("../../../animations/office/sheets/role_designer.png"),
     },
     SeatSpec {
         name: "explorer",
-        draw_rect: [552, 292, 182, 119],
+        draw_rect: [931, 510, 155, 131],
         bytes: include_bytes!("../../../animations/office/sheets/role_explorer.png"),
     },
     SeatSpec {
         name: "fixer",
-        draw_rect: [595, 262, 151, 115],
+        draw_rect: [1015, 454, 150, 117],
         bytes: include_bytes!("../../../animations/office/sheets/role_fixer.png"),
     },
     SeatSpec {
         name: "acp1",
-        draw_rect: [177, 343, 151, 180],
+        draw_rect: [325, 657, 130, 161],
         bytes: include_bytes!("../../../animations/office/sheets/visitor_acp1.png"),
     },
     SeatSpec {
         name: "acp2",
-        draw_rect: [380, 453, 116, 129],
+        draw_rect: [602, 762, 130, 160],
         bytes: include_bytes!("../../../animations/office/sheets/visitor_acp2.png"),
     },
     SeatSpec {
         name: "acp3",
-        draw_rect: [242, 343, 74, 127],
+        draw_rect: [404, 590, 133, 162],
         bytes: include_bytes!("../../../animations/office/sheets/visitor_acp3.png"),
     },
     SeatSpec {
         name: "acp4",
-        draw_rect: [428, 418, 102, 114],
+        draw_rect: [682, 696, 126, 160],
         bytes: include_bytes!("../../../animations/office/sheets/visitor_acp4.png"),
     },
 ];
@@ -257,7 +283,8 @@ impl ReportArt {
                     texture: ctx.load_texture(
                         format!("office-report-{name}"),
                         image,
-                        TextureOptions::NEAREST,
+                        // Anti-aliased Cycles Holdout RGBA pages with transparent padding filter cleanly.
+                        TextureOptions::LINEAR,
                     ),
                     size,
                 }
@@ -417,8 +444,8 @@ impl Art {
                 texture: ctx.load_texture(
                     format!("office-sheet-{name}"),
                     image,
-                    // Interpolating the binary cutout masks creates bright fringes on macOS.
-                    TextureOptions::NEAREST,
+                    // Anti-aliased Cycles Holdout RGBA sheets with transparent padding filter cleanly.
+                    TextureOptions::LINEAR,
                 ),
                 draw_rect,
                 rows,
@@ -557,10 +584,32 @@ fn rect_in_bounds(draw_rect: [u32; 4]) -> bool {
         && y.checked_add(h).is_some_and(|end| end <= BASE_SIZE[1])
 }
 
+fn premultiply_srgb(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len());
+    for px in rgba.chunks_exact(4) {
+        let a = u16::from(px[3]);
+        if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            out.extend_from_slice(px);
+        } else {
+            out.push(((u16::from(px[0]) * a + 127) / 255) as u8);
+            out.push(((u16::from(px[1]) * a + 127) / 255) as u8);
+            out.push(((u16::from(px[2]) * a + 127) / 255) as u8);
+            out.push(px[3]);
+        }
+    }
+    out
+}
+
 fn decode_png(bytes: &[u8]) -> Result<ColorImage, image::ImageError> {
     let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)?.to_rgba8();
     let size = [image.width() as usize, image.height() as usize];
-    Ok(ColorImage::from_rgba_unmultiplied(size, image.as_raw()))
+    // egui_glow 0.29 blends with ONE, ONE_MINUS_SRC_ALPHA in gamma space (FRAMEBUFFER_SRGB disabled).
+    // Premultiplying in gamma space avoids the bright white fringes caused by
+    // ColorImage::from_rgba_unmultiplied's linear-space premultiplication on anti-aliased sprites.
+    let premul = premultiply_srgb(image.as_raw());
+    Ok(ColorImage::from_rgba_premultiplied(size, &premul))
 }
 
 fn is_base_aspect_valid(size: [usize; 2]) -> bool {
@@ -700,7 +749,7 @@ mod tests {
 
     #[test]
     fn geometry_preserves_5_to_4_canvas_and_scales_draw_rects() {
-        let exact = Rect::from_min_size(pos2(10.0, 20.0), vec2(450.0, 360.0));
+        let exact = Rect::from_min_size(pos2(10.0, 20.0), vec2(750.0, 600.0));
         assert_eq!(fit_canvas(exact), exact);
 
         let wide = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 400.0));
@@ -713,7 +762,7 @@ mod tests {
         assert_eq!(fitted_tall.size(), vec2(500.0, 400.0));
         assert_eq!(fitted_tall.center(), tall.center());
 
-        let half = Rect::from_min_size(pos2(10.0, 20.0), vec2(450.0, 360.0));
+        let half = Rect::from_min_size(pos2(10.0, 20.0), vec2(750.0, 600.0));
         assert_eq!(
             seat_rect([100, 200, 120, 80], half),
             Rect::from_min_size(pos2(60.0, 120.0), vec2(60.0, 40.0))
@@ -726,8 +775,8 @@ mod tests {
         assert!(rect_in_bounds([10, 20, 100, 80]));
         assert!(!rect_in_bounds([0, 0, 0, 80]));
         assert!(!rect_in_bounds([0, 0, 80, 0]));
-        assert!(!rect_in_bounds([850, 0, 100, 80]));
-        assert!(!rect_in_bounds([0, 700, 80, 40]));
+        assert!(!rect_in_bounds([BASE_SIZE[0] - 10, 0, 20, 20]));
+        assert!(!rect_in_bounds([0, BASE_SIZE[1] - 20, 80, 40]));
         assert!(!rect_in_bounds([u32::MAX, 0, 1, 1]));
     }
 
@@ -738,7 +787,26 @@ mod tests {
         assert_eq!(image.size, [2, 2]);
         assert_eq!(
             image.pixels[0],
-            Color32::from_rgba_unmultiplied(12, 34, 56, 78)
+            Color32::from_rgba_premultiplied(4, 10, 17, 78)
+        );
+
+        let edge_png = encode_png(1, 1, [186, 141, 120, 24]);
+        let edge_image = decode_png(&edge_png).expect("decode edge png");
+        assert_eq!(
+            edge_image.pixels[0],
+            Color32::from_rgba_premultiplied(18, 13, 11, 24)
+        );
+
+        let opaque_png = encode_png(1, 1, [12, 34, 56, 255]);
+        assert_eq!(
+            decode_png(&opaque_png).unwrap().pixels[0],
+            Color32::from_rgba_premultiplied(12, 34, 56, 255)
+        );
+
+        let transparent_png = encode_png(1, 1, [99, 88, 77, 0]);
+        assert_eq!(
+            decode_png(&transparent_png).unwrap().pixels[0],
+            Color32::from_rgba_premultiplied(0, 0, 0, 0)
         );
 
         let jpeg = encode_jpeg(2, 2);
@@ -769,8 +837,8 @@ mod tests {
         });
 
         let art = Art::load_from(&ctx, &base_png, &specs).expect("load valid in-memory png art");
-        let canvas = art.base_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(450.0, 360.0)));
-        assert_eq!(canvas.size(), vec2(450.0, 360.0));
+        let canvas = art.base_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(750.0, 600.0)));
+        assert_eq!(canvas.size(), vec2(750.0, 600.0));
         let first_id = art.base_texture_id();
         assert_eq!(art.base_texture_id(), first_id);
 
@@ -815,7 +883,7 @@ mod tests {
             draw_rect: [i as u32 * 20, 10, 16, 16],
             bytes: &sheet_2,
         });
-        bad_rect_specs[0].draw_rect = [890, 0, 20, 20];
+        bad_rect_specs[0].draw_rect = [BASE_SIZE[0] - 10, 0, 20, 20];
         assert!(Art::load_from(&ctx, &base_png, &bad_rect_specs).is_none());
 
         let bad_sheet = encode_png(80, 48, [0, 0, 0, 255]);
@@ -918,7 +986,10 @@ mod tests {
     fn art_load_loads_all_embedded_sheets_with_matching_rects() {
         let ctx = Context::default();
         let art = Art::load(&ctx).expect("load embedded office art");
-        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 720.0));
+        let bounds = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(BASE_SIZE[0] as f32, BASE_SIZE[1] as f32),
+        );
         let canvas = art.base_rect(bounds);
         assert_eq!(canvas, bounds);
 
@@ -995,37 +1066,55 @@ mod tests {
     }
 
     #[test]
-    fn office_report_embedded_atlas_loads_all_seats_lead_and_validates_nearest() {
+    fn office_report_embedded_atlas_loads_all_seats_lead_and_validates_linear() {
         let ctx = Context::default();
         let art = Art::load(&ctx).expect("load embedded office art");
         assert!(art.has_reports());
 
-        let page_image =
-            image::load_from_memory_with_format(super::REPORT_PAGES[0].1, ImageFormat::Png)
-                .expect("decode embedded report page");
-        assert!(page_image.color().has_alpha());
-        let rgba = page_image.to_rgba8();
-        assert!(rgba.pixels().any(|p| p[3] == 0));
-        assert!(rgba.pixels().any(|p| p[3] > 0));
+        for &(name, bytes) in super::REPORT_PAGES {
+            let page_image = image::load_from_memory_with_format(bytes, ImageFormat::Png)
+                .unwrap_or_else(|err| panic!("decode embedded report page {name}: {err}"));
+            assert!(
+                page_image.color().has_alpha(),
+                "report page {name} lacks alpha"
+            );
+            let rgba = page_image.to_rgba8();
+            assert!(
+                rgba.pixels().any(|p| p[3] == 0),
+                "report page {name} lacks transparent pixels"
+            );
+            assert!(
+                rgba.pixels().any(|p| p[3] > 0),
+                "report page {name} lacks visible pixels"
+            );
+        }
 
-        // Verify texture upload used NEAREST filtering for report page textures.
-        let mut saw_report_page = false;
-        let output = ctx.run(egui::RawInput::default(), |_ctx| {});
-        for (id, delta) in &output.textures_delta.set {
-            if let Some(frame) = art.report_frame(
-                1,
-                0.0,
-                Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 720.0)),
-            ) {
-                if *id == frame.0.texture_id {
-                    assert_eq!(delta.options, egui::TextureOptions::NEAREST);
-                    saw_report_page = true;
+        // Verify texture upload used LINEAR filtering for report page textures.
+        let full = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(BASE_SIZE[0] as f32, BASE_SIZE[1] as f32),
+        );
+        let mut page_tex_ids = std::collections::HashSet::new();
+        for seat in 1..SEAT_COUNT {
+            for frame_idx in 0..60 {
+                if let Some((frame, _, _)) = art.report_frame_at(seat, frame_idx, full) {
+                    page_tex_ids.insert(frame.texture_id);
                 }
             }
         }
-        assert!(
-            saw_report_page,
-            "expected NEAREST texture delta for report page"
+        assert_eq!(page_tex_ids.len(), super::REPORT_PAGES.len());
+        let mut saw_report_pages = 0usize;
+        let output = ctx.run(egui::RawInput::default(), |_ctx| {});
+        for (id, delta) in &output.textures_delta.set {
+            if page_tex_ids.contains(id) {
+                assert_eq!(delta.options, egui::TextureOptions::LINEAR);
+                saw_report_pages += 1;
+            }
+        }
+        assert_eq!(
+            saw_report_pages,
+            super::REPORT_PAGES.len(),
+            "expected LINEAR texture delta for every embedded report page"
         );
 
         let canvas = Rect::from_min_size(pos2(10.0, 20.0), vec2(450.0, 360.0));
@@ -1074,7 +1163,10 @@ mod tests {
         let valid_art = Art::load_from_with_reports(&ctx, &base_png, &specs, &valid_json, &pages)
             .expect("office art should load");
         assert!(valid_art.has_reports());
-        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 720.0));
+        let canvas = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(BASE_SIZE[0] as f32, BASE_SIZE[1] as f32),
+        );
         let (frame, rect, depth) = valid_art.report_frame(1, 0.0, canvas).unwrap();
         assert_eq!(depth, SEAT_COUNT);
         assert_eq!(
@@ -1148,7 +1240,7 @@ mod tests {
             v["seats"]["1"][0]["src"] = serde_json::json!([0, 0, 10, 0]);
         }));
         cases.push(mutate("dst-oob-canvas", |v| {
-            v["lead"][0]["dst"] = serde_json::json!([890, 0, 20, 40]);
+            v["lead"][0]["dst"] = serde_json::json!([BASE_SIZE[0] - 10, 0, 20, 40]);
         }));
         cases.push(mutate("dst-zero-width", |v| {
             v["seats"]["1"][0]["dst"] = serde_json::json!([0, 0, 0, 20]);
