@@ -121,7 +121,28 @@ fn install_cjk_fallback_from(ctx: &egui::Context, candidates: &[(&str, u32)]) ->
 }
 
 pub(super) fn install_cjk_fallback(ctx: &egui::Context) -> bool {
-    install_cjk_fallback_from(ctx, system_cjk_candidates())
+    let started = std::time::Instant::now();
+    let loaded = install_cjk_fallback_from(ctx, system_cjk_candidates());
+    crate::log::debug(format!(
+        "CJK fallback font setup loaded={loaded} elapsed_ms={}",
+        started.elapsed().as_millis()
+    ));
+    loaded
+}
+
+/// Loads and registers the system CJK fallback font on a background thread so
+/// frame 1 renders without waiting on font file reads/parsing. Screenshot runs
+/// stay synchronous so frame 1 always captures real Chinese glyphs.
+pub(super) fn install_cjk_fallback_async(ctx: egui::Context) {
+    if std::env::var_os("EFRAME_SCREENSHOT_TO").is_some() {
+        install_cjk_fallback(&ctx);
+        return;
+    }
+    std::thread::spawn(move || {
+        if install_cjk_fallback(&ctx) {
+            ctx.request_repaint();
+        }
+    });
 }
 
 #[cfg(test)]

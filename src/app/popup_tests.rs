@@ -631,7 +631,7 @@ fn native_popup_caps_its_size_on_a_small_high_dpi_work_area() {
             combo_button.left() >= 12.0 && combo_button.right() <= 292.0,
             "preset combo exceeds the capped popup's content width: {combo_button:?}"
         );
-        for label in ["Open project folder", "Copy path", "Quit"] {
+        for label in ["打开目录", "复制路径", "退出"] {
             let (bounds, clip_rect) = scrolled
                 .child_output
                 .shapes
@@ -989,7 +989,7 @@ fn popup_office_view_switches_between_global_and_live_project() {
         assert_eq!(popup.office_project(), None);
 
         let ready = popup.frame(input(popup_id(), true, vec![]));
-        let combo = popup_text_bounds(&ready, "All projects").center();
+        let combo = popup_text_bounds(&ready, "全部项目").center();
         click_popup_at(&popup, combo);
         let menu = popup.frame(input(popup_id(), true, vec![]));
         let project = popup_text_bounds(&menu, "popup-target").center();
@@ -1002,7 +1002,7 @@ fn popup_office_view_switches_between_global_and_live_project() {
         let combo = popup_text_bounds(&after, "popup-target").center();
         click_popup_at(&popup, combo);
         let menu = popup.frame(input(popup_id(), true, vec![]));
-        let all = popup_text_bounds(&menu, "All projects").center();
+        let all = popup_text_bounds(&menu, "全部项目").center();
         let chosen = click_popup_at(&popup, all);
         assert_eq!(chosen.selected, Some(CompanionMenuAction::OfficeChanged));
         assert_eq!(popup.office_project(), None);

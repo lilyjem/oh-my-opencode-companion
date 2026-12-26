@@ -452,12 +452,11 @@ impl StateWriteLock {
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     let snapshot = read_state_lock_snapshot(&lock_path);
-                    if !state_lock_snapshot_is_live(&snapshot) {
-                        if remove_state_lock_if_matches(&lock_path, &snapshot)
+                    if !state_lock_snapshot_is_live(&snapshot)
+                        && remove_state_lock_if_matches(&lock_path, &snapshot)
                             == LockRemoval::Removed
-                        {
-                            continue;
-                        }
+                    {
+                        continue;
                     }
                     std::thread::sleep(Duration::from_millis(STATE_LOCK_RETRY_MS));
                 }
@@ -498,15 +497,21 @@ impl Drop for StateWriteLock {
     }
 }
 
-/// Starts a background thread that polls the state file for changes.
-/// Returns a receiver that fires whenever the file content changes.
-pub fn start_watcher(path: PathBuf) -> Receiver<()> {
+/// Starts a background state-file watcher and invokes `on_change` immediately
+/// whenever a new modification timestamp is observed so the UI can wake up.
+pub fn start_watcher_with_wake<F>(path: PathBuf, on_change: F) -> Receiver<()>
+where
+    F: Fn() + Send + 'static,
+{
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || poll_loop(path, tx));
+    std::thread::spawn(move || poll_loop(path, tx, on_change));
     rx
 }
 
-fn poll_loop(path: PathBuf, tx: Sender<()>) {
+fn poll_loop<F>(path: PathBuf, tx: Sender<()>, on_change: F)
+where
+    F: Fn(),
+{
     let mut last_mtime: Option<std::time::SystemTime> = None;
     loop {
         if let Ok(meta) = std::fs::metadata(&path) {
@@ -516,6 +521,7 @@ fn poll_loop(path: PathBuf, tx: Sender<()>) {
                     if tx.send(()).is_err() {
                         return;
                     }
+                    on_change();
                 }
             }
         }

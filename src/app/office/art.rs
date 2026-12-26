@@ -9,12 +9,29 @@ use super::SEAT_COUNT;
 pub(in crate::app) const DRAW_ORDER: [usize; SEAT_COUNT] = [3, 0, 2, 6, 1, 5, 4, 9, 7, 10, 8];
 
 pub(in crate::app) const BASE_SIZE: [u32; 2] = [1500, 1200];
+// Opaque office base benefits from hardware trilinear mipmaps during downscaling.
+pub(in crate::app) const OFFICE_BASE_TEXTURE_OPTIONS: TextureOptions =
+    TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+// Transparent RGBA sprites use linear filtering without GL_SRGB8_ALPHA8 mipmaps
+// so cutout edges never pick up white alpha halos.
+pub(in crate::app) const OFFICE_SPRITE_TEXTURE_OPTIONS: TextureOptions = TextureOptions::LINEAR;
 const SHEET_COLS: usize = 5;
 const VISITOR_ROWS: usize = 2;
 const RESIDENT_ROWS: usize = 5;
 const PING_PONG: [usize; 8] = [0, 1, 2, 3, 4, 3, 2, 1];
 const REPORT_VERSION: u32 = 1;
 const REPORT_FPS: u32 = 12;
+pub(in crate::app) const REPORT_FPS_F64: f64 = REPORT_FPS as f64;
+pub(in crate::app) const SHELL_ROOMBA_FPS: f64 = 8.0;
+pub(in crate::app) const SHELL_LEAD_SIP_FRAME_MS: f64 = 220.0;
+const SHELL_META_BYTES: &[u8] = include_bytes!("../../../animations/office/shell/meta.json");
+const SHELL_LEAD_SIP_BYTES: &[u8] = include_bytes!("../../../animations/office/shell/lead_sip.png");
+const SHELL_ROOMBA_BYTES: &[u8] = include_bytes!("../../../animations/office/shell/roomba.png");
+const SHELL_COFFEE_BYTES: &[u8] =
+    include_bytes!("../../../animations/office/shell/prop_coffee.png");
+const SHELL_PIZZA_BYTES: &[u8] = include_bytes!("../../../animations/office/shell/prop_pizza.png");
+const SHELL_MOON_BYTES: &[u8] =
+    include_bytes!("../../../animations/office/shell/overtime_moon.png");
 const REPORT_SEAT_FRAMES: usize = 60;
 const REPORT_LEAD_FRAMES: usize = 18;
 const REPORT_META_BYTES: &[u8] = include_bytes!("../../../animations/office/report/frames.json");
@@ -167,6 +184,13 @@ struct ReportPage {
     size: [usize; 2],
 }
 
+struct DecodedReportArt {
+    fps: u32,
+    pages: Vec<(&'static str, ColorImage)>,
+    seats: [Vec<RawReportFrame>; SEAT_COUNT - 1],
+    lead: Vec<RawReportFrame>,
+}
+
 struct ReportArt {
     fps: u32,
     pages: Vec<ReportPage>,
@@ -174,108 +198,120 @@ struct ReportArt {
     lead: Vec<RawReportFrame>,
 }
 
-impl ReportArt {
-    fn load_from(ctx: &Context, meta_bytes: &[u8], pages: &[(&str, &[u8])]) -> Option<Self> {
-        let mut meta: RawReportAtlas = serde_json::from_slice(meta_bytes)
-            .map_err(|err| crate::log::debug(format!("office report meta parse failed err={err}")))
+fn decode_report_art(
+    meta_bytes: &[u8],
+    pages: &[(&'static str, &[u8])],
+) -> Option<DecodedReportArt> {
+    let mut meta: RawReportAtlas = serde_json::from_slice(meta_bytes)
+        .map_err(|err| crate::log::debug(format!("office report meta parse failed err={err}")))
+        .ok()?;
+    if meta.version != REPORT_VERSION
+        || meta.canvas != BASE_SIZE
+        || meta.fps != REPORT_FPS
+        || meta.lead_seat != 0
+    {
+        crate::log::debug(format!(
+            "office report meta header invalid version={} canvas={:?} fps={} lead_seat={}",
+            meta.version, meta.canvas, meta.fps, meta.lead_seat
+        ));
+        return None;
+    }
+    if meta.pages.is_empty() || meta.pages.len() != pages.len() {
+        crate::log::debug(format!(
+            "office report page count mismatch meta={} embedded={}",
+            meta.pages.len(),
+            pages.len()
+        ));
+        return None;
+    }
+
+    let mut decoded_pages = Vec::with_capacity(pages.len());
+    let mut page_sizes = Vec::with_capacity(pages.len());
+    for (meta_name, &(expected_name, bytes)) in meta.pages.iter().zip(pages.iter()) {
+        if meta_name != expected_name {
+            crate::log::debug(format!(
+                "office report page name mismatch meta={meta_name:?} expected={expected_name:?}"
+            ));
+            return None;
+        }
+        let image = decode_png(bytes)
+            .map_err(|err| {
+                crate::log::debug(format!(
+                    "office report page decode failed name={expected_name} err={err}"
+                ))
+            })
             .ok()?;
-        if meta.version != REPORT_VERSION
-            || meta.canvas != BASE_SIZE
-            || meta.fps != REPORT_FPS
-            || meta.lead_seat != 0
-        {
+        if image.size[0] == 0 || image.size[1] == 0 {
             crate::log::debug(format!(
-                "office report meta header invalid version={} canvas={:?} fps={} lead_seat={}",
-                meta.version, meta.canvas, meta.fps, meta.lead_seat
+                "office report page empty name={expected_name} size={:?}",
+                image.size
             ));
             return None;
         }
-        if meta.pages.is_empty() || meta.pages.len() != pages.len() {
-            crate::log::debug(format!(
-                "office report page count mismatch meta={} embedded={}",
-                meta.pages.len(),
-                pages.len()
-            ));
-            return None;
-        }
+        page_sizes.push(image.size);
+        decoded_pages.push((expected_name, image));
+    }
 
-        // Decode and validate every page and frame entry before uploading textures.
-        let mut decoded_pages = Vec::with_capacity(pages.len());
-        let mut page_sizes = Vec::with_capacity(pages.len());
-        for (meta_name, &(expected_name, bytes)) in meta.pages.iter().zip(pages.iter()) {
-            if meta_name != expected_name {
-                crate::log::debug(format!(
-                    "office report page name mismatch meta={meta_name:?} expected={expected_name:?}"
-                ));
-                return None;
-            }
-            let image = decode_png(bytes)
-                .map_err(|err| {
-                    crate::log::debug(format!(
-                        "office report page decode failed name={expected_name} err={err}"
-                    ))
-                })
-                .ok()?;
-            if image.size[0] == 0 || image.size[1] == 0 {
-                crate::log::debug(format!(
-                    "office report page empty name={expected_name} size={:?}",
-                    image.size
-                ));
-                return None;
-            }
-            page_sizes.push(image.size);
-            decoded_pages.push((expected_name, image));
-        }
-
-        if meta.seats.len() != SEAT_COUNT - 1 {
+    if meta.seats.len() != SEAT_COUNT - 1 {
+        crate::log::debug(format!(
+            "office report seat count invalid count={}",
+            meta.seats.len()
+        ));
+        return None;
+    }
+    let mut seats = Vec::with_capacity(SEAT_COUNT - 1);
+    for seat in 1..SEAT_COUNT {
+        let Some(frames) = meta.seats.remove(&seat.to_string()) else {
+            crate::log::debug(format!("office report missing seat key={seat}"));
+            return None;
+        };
+        if frames.len() != REPORT_SEAT_FRAMES {
             crate::log::debug(format!(
-                "office report seat count invalid count={}",
-                meta.seats.len()
+                "office report frame count invalid seat={seat} count={}",
+                frames.len()
             ));
             return None;
         }
-        let mut seats = Vec::with_capacity(SEAT_COUNT - 1);
-        for seat in 1..SEAT_COUNT {
-            let Some(frames) = meta.seats.remove(&seat.to_string()) else {
-                crate::log::debug(format!("office report missing seat key={seat}"));
-                return None;
-            };
-            if frames.len() != REPORT_SEAT_FRAMES {
-                crate::log::debug(format!(
-                    "office report frame count invalid seat={seat} count={}",
-                    frames.len()
-                ));
-                return None;
-            }
-            for (idx, frame) in frames.iter().enumerate() {
-                if !report_frame_valid(*frame, &page_sizes) {
-                    crate::log::debug(format!(
-                        "office report frame invalid seat={seat} idx={idx} frame={{page:{} src:{:?} dst:{:?} depth:{}}}",
-                        frame.page, frame.src, frame.dst, frame.depth
-                    ));
-                    return None;
-                }
-            }
-            seats.push(frames);
-        }
-        if meta.lead.len() != REPORT_LEAD_FRAMES {
-            crate::log::debug(format!(
-                "office report lead frame count invalid count={}",
-                meta.lead.len()
-            ));
-            return None;
-        }
-        for (idx, frame) in meta.lead.iter().enumerate() {
+        for (idx, frame) in frames.iter().enumerate() {
             if !report_frame_valid(*frame, &page_sizes) {
                 crate::log::debug(format!(
-                    "office report lead frame invalid idx={idx} frame={{page:{} src:{:?} dst:{:?} depth:{}}}",
+                    "office report frame invalid seat={seat} idx={idx} frame={{page:{} src:{:?} dst:{:?} depth:{}}}",
                     frame.page, frame.src, frame.dst, frame.depth
                 ));
                 return None;
             }
         }
+        seats.push(frames);
+    }
+    if meta.lead.len() != REPORT_LEAD_FRAMES {
+        crate::log::debug(format!(
+            "office report lead frame count invalid count={}",
+            meta.lead.len()
+        ));
+        return None;
+    }
+    for (idx, frame) in meta.lead.iter().enumerate() {
+        if !report_frame_valid(*frame, &page_sizes) {
+            crate::log::debug(format!(
+                "office report lead frame invalid idx={idx} frame={{page:{} src:{:?} dst:{:?} depth:{}}}",
+                frame.page, frame.src, frame.dst, frame.depth
+            ));
+            return None;
+        }
+    }
 
-        let uploaded_pages = decoded_pages
+    Some(DecodedReportArt {
+        fps: meta.fps,
+        pages: decoded_pages,
+        seats: seats.try_into().ok()?,
+        lead: meta.lead,
+    })
+}
+
+impl ReportArt {
+    fn upload(ctx: &Context, decoded: DecodedReportArt) -> Self {
+        let uploaded_pages = decoded
+            .pages
             .into_iter()
             .map(|(name, image)| {
                 let size = image.size;
@@ -283,20 +319,29 @@ impl ReportArt {
                     texture: ctx.load_texture(
                         format!("office-report-{name}"),
                         image,
-                        // Anti-aliased Cycles Holdout RGBA pages with transparent padding filter cleanly.
-                        TextureOptions::LINEAR,
+                        OFFICE_SPRITE_TEXTURE_OPTIONS,
                     ),
                     size,
                 }
             })
             .collect();
 
-        Some(Self {
-            fps: meta.fps,
+        Self {
+            fps: decoded.fps,
             pages: uploaded_pages,
-            seats: seats.try_into().ok()?,
-            lead: meta.lead,
-        })
+            seats: decoded.seats,
+            lead: decoded.lead,
+        }
+    }
+
+    #[cfg(test)]
+    fn load_from(
+        ctx: &Context,
+        meta_bytes: &[u8],
+        pages: &[(&'static str, &[u8])],
+    ) -> Option<Self> {
+        let decoded = decode_report_art(meta_bytes, pages)?;
+        Some(Self::upload(ctx, decoded))
     }
 
     fn frame_index(&self, elapsed: f64) -> Option<usize> {
@@ -334,6 +379,7 @@ impl ReportArt {
         ))
     }
 
+    #[cfg(test)]
     fn frame(
         &self,
         seat: usize,
@@ -361,15 +407,362 @@ fn report_frame_valid(frame: RawReportFrame, page_sizes: &[[usize; 2]]) -> bool 
         && frame.depth <= SEAT_COUNT
 }
 
+#[derive(Deserialize)]
+struct RawShellMeta {
+    version: u32,
+    canvas: [u32; 2],
+    roomba_fps: f64,
+    lead_sip_frame_ms: f64,
+    lead_sip: RawShellStrip,
+    roomba: RawShellRoomba,
+    props: RawShellProps,
+}
+
+#[derive(Deserialize)]
+struct RawShellStrip {
+    file: String,
+    dst: [u32; 4],
+    cols: usize,
+}
+
+#[derive(Deserialize)]
+struct RawShellRoomba {
+    file: String,
+    frames: Vec<RawShellRoombaFrame>,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+struct RawShellRoombaFrame {
+    src: [u32; 4],
+    dst: [u32; 4],
+    depth: usize,
+}
+
+#[derive(Deserialize)]
+struct RawShellProps {
+    coffee: RawShellCoffee,
+    pizza: RawShellProp,
+    moon: RawShellProp,
+    sconces: Vec<[f32; 2]>,
+}
+
+#[derive(Deserialize)]
+struct RawShellCoffee {
+    file: String,
+    dst: [u32; 4],
+    steam_anchor: [f32; 2],
+}
+
+#[derive(Deserialize)]
+struct RawShellProp {
+    file: String,
+    dst: [u32; 4],
+}
+
+struct ShellStrip {
+    texture: TextureHandle,
+    dst: [u32; 4],
+    cols: usize,
+}
+
+impl ShellStrip {
+    fn frame(
+        &self,
+        time_seconds: f64,
+        speed: f32,
+        frame_ms: f64,
+        canvas: Rect,
+    ) -> (AnimationFrame, Rect) {
+        let col = if !time_seconds.is_finite() || time_seconds <= 0.0 || self.cols <= 1 {
+            0
+        } else {
+            let speed = f64::from(crate::gifs::normalized_speed(speed));
+            let tick = (time_seconds * 1000.0 * speed / frame_ms.max(1.0)).floor() as usize;
+            let cycle = (self.cols - 1) * 2;
+            let pos = tick % cycle;
+            if pos < self.cols {
+                pos
+            } else {
+                cycle - pos
+            }
+        };
+        let w = 1.0 / self.cols as f32;
+        let uv = Rect::from_min_max(pos2(col as f32 * w, 0.0), pos2((col + 1) as f32 * w, 1.0));
+        (
+            AnimationFrame {
+                texture_id: self.texture.id(),
+                uv,
+            },
+            seat_rect(self.dst, canvas),
+        )
+    }
+}
+
+struct ShellProp {
+    texture: TextureHandle,
+    dst: [u32; 4],
+}
+
+struct ShellArt {
+    roomba_fps: f64,
+    lead_sip_frame_ms: f64,
+    lead_sip: ShellStrip,
+    roomba_tex: TextureHandle,
+    roomba_size: [usize; 2],
+    roomba_frames: Vec<RawShellRoombaFrame>,
+    coffee: ShellProp,
+    steam_anchor: [f32; 2],
+    pizza: ShellProp,
+    moon: ShellProp,
+    sconces: Vec<[f32; 2]>,
+    sconce_glow: TextureHandle,
+}
+
+fn build_sconce_glow_texture(ctx: &Context) -> TextureHandle {
+    let size = 64usize;
+    let mut raw = Vec::with_capacity(size * size * 4);
+    for y in 0..size {
+        let ny = (y as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+        for x in 0..size {
+            let nx = (x as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+            let r = (nx * nx + ny * ny).sqrt();
+            let falloff = (1.0 - r).max(0.0).powf(2.6);
+            let a = (falloff * 78.0).round().clamp(0.0, 255.0) as u8;
+            raw.extend_from_slice(&[255, 214, 132, a]);
+        }
+    }
+    let premul = premultiply_srgb(&raw);
+    let image = ColorImage::from_rgba_premultiplied([size, size], &premul);
+    ctx.load_texture(
+        "office-shell-sconce-glow",
+        image,
+        OFFICE_SPRITE_TEXTURE_OPTIONS,
+    )
+}
+
+impl ShellArt {
+    fn load_from(
+        ctx: &Context,
+        meta_bytes: &[u8],
+        lead_bytes: &[u8],
+        roomba_bytes: &[u8],
+        coffee_bytes: &[u8],
+        pizza_bytes: &[u8],
+        moon_bytes: &[u8],
+    ) -> Option<Self> {
+        let meta: RawShellMeta = serde_json::from_slice(meta_bytes)
+            .map_err(|err| crate::log::debug(format!("shell meta parse failed err={err}")))
+            .ok()?;
+        if meta.version != 1
+            || meta.canvas != BASE_SIZE
+            || !meta.roomba_fps.is_finite()
+            || meta.roomba_fps <= 0.0
+            || !meta.lead_sip_frame_ms.is_finite()
+            || meta.lead_sip_frame_ms <= 0.0
+            || meta.lead_sip.cols == 0
+            || !rect_in_bounds(meta.lead_sip.dst)
+            || meta.roomba.frames.is_empty()
+            || !rect_in_bounds(meta.props.coffee.dst)
+            || !rect_in_bounds(meta.props.pizza.dst)
+            || !rect_in_bounds(meta.props.moon.dst)
+        {
+            crate::log::debug("shell meta validation failed");
+            return None;
+        }
+        let _ = (
+            &meta.lead_sip.file,
+            &meta.roomba.file,
+            &meta.props.coffee.file,
+            &meta.props.pizza.file,
+            &meta.props.moon.file,
+        );
+
+        let load_strip = |name: &str, bytes: &[u8], spec: &RawShellStrip| -> Option<ShellStrip> {
+            if spec.cols == 0 || !rect_in_bounds(spec.dst) {
+                return None;
+            }
+            let image = decode_png(bytes).ok()?;
+            let expected_w = (spec.dst[2] as usize).checked_mul(spec.cols)?;
+            if image.size != [expected_w, spec.dst[3] as usize] {
+                crate::log::debug(format!(
+                    "shell strip size mismatch name={name} got={:?} expected=[{expected_w}, {}]",
+                    image.size, spec.dst[3]
+                ));
+                return None;
+            }
+            Some(ShellStrip {
+                texture: ctx.load_texture(name, image, OFFICE_SPRITE_TEXTURE_OPTIONS),
+                dst: spec.dst,
+                cols: spec.cols,
+            })
+        };
+
+        let lead_sip = load_strip("office-shell-lead-sip", lead_bytes, &meta.lead_sip)?;
+
+        let roomba_image = decode_png(roomba_bytes).ok()?;
+        let roomba_size = roomba_image.size;
+        for frame in &meta.roomba.frames {
+            let [sx, sy, sw, sh] = frame.src;
+            let ok = sw > 0
+                && sh > 0
+                && (sx as usize)
+                    .checked_add(sw as usize)
+                    .is_some_and(|e| e <= roomba_size[0])
+                && (sy as usize)
+                    .checked_add(sh as usize)
+                    .is_some_and(|e| e <= roomba_size[1])
+                && rect_in_bounds(frame.dst)
+                && frame.depth <= SEAT_COUNT;
+            if !ok {
+                crate::log::debug("shell roomba frame invalid");
+                return None;
+            }
+        }
+        let roomba_tex = ctx.load_texture(
+            "office-shell-roomba",
+            roomba_image,
+            OFFICE_SPRITE_TEXTURE_OPTIONS,
+        );
+
+        let load_prop = |name: &str, bytes: &[u8], dst: [u32; 4]| -> Option<ShellProp> {
+            let image = decode_png(bytes).ok()?;
+            if image.size != [dst[2] as usize, dst[3] as usize] {
+                return None;
+            }
+            Some(ShellProp {
+                texture: ctx.load_texture(name, image, OFFICE_SPRITE_TEXTURE_OPTIONS),
+                dst,
+            })
+        };
+        let coffee = load_prop("office-shell-coffee", coffee_bytes, meta.props.coffee.dst)?;
+        let pizza = load_prop("office-shell-pizza", pizza_bytes, meta.props.pizza.dst)?;
+        let moon = load_prop("office-shell-moon", moon_bytes, meta.props.moon.dst)?;
+        let sconce_glow = build_sconce_glow_texture(ctx);
+
+        Some(Self {
+            roomba_fps: meta.roomba_fps,
+            lead_sip_frame_ms: meta.lead_sip_frame_ms,
+            lead_sip,
+            roomba_tex,
+            roomba_size,
+            roomba_frames: meta.roomba.frames,
+            coffee,
+            steam_anchor: meta.props.coffee.steam_anchor,
+            pizza,
+            moon,
+            sconces: meta.props.sconces,
+            sconce_glow,
+        })
+    }
+
+    fn roomba_frame(
+        &self,
+        time_seconds: f64,
+        speed: f32,
+        canvas: Rect,
+    ) -> Option<(AnimationFrame, Rect, usize)> {
+        if self.roomba_frames.is_empty() {
+            return None;
+        }
+        let idx = if !time_seconds.is_finite() || time_seconds <= 0.0 {
+            0
+        } else {
+            let speed = f64::from(crate::gifs::normalized_speed(speed));
+            (time_seconds * self.roomba_fps * speed).floor() as usize % self.roomba_frames.len()
+        };
+        let entry = self.roomba_frames[idx];
+        let [sx, sy, sw, sh] = entry.src;
+        let [pw, ph] = self.roomba_size;
+        let uv = Rect::from_min_max(
+            pos2(sx as f32 / pw as f32, sy as f32 / ph as f32),
+            pos2((sx + sw) as f32 / pw as f32, (sy + sh) as f32 / ph as f32),
+        );
+        Some((
+            AnimationFrame {
+                texture_id: self.roomba_tex.id(),
+                uv,
+            },
+            seat_rect(entry.dst, canvas),
+            entry.depth,
+        ))
+    }
+}
+
 pub(in crate::app) struct Art {
     base: TextureHandle,
     sheets: [SeatArt; SEAT_COUNT],
     reports: Option<ReportArt>,
+    pending_reports: Option<std::sync::mpsc::Receiver<Option<DecodedReportArt>>>,
+    shell: Option<ShellArt>,
 }
 
 impl Art {
+    pub(in crate::app) fn load_fast(ctx: &Context) -> Option<Self> {
+        let started = std::time::Instant::now();
+        let mut art = Self::load_base(ctx, BASE_BYTES, &SEATS, None)?;
+        art.shell = ShellArt::load_from(
+            ctx,
+            SHELL_META_BYTES,
+            SHELL_LEAD_SIP_BYTES,
+            SHELL_ROOMBA_BYTES,
+            SHELL_COFFEE_BYTES,
+            SHELL_PIZZA_BYTES,
+            SHELL_MOON_BYTES,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            let decoded = decode_report_art(REPORT_META_BYTES, REPORT_PAGES);
+            crate::log::debug(format!(
+                "office report atlas background decode ok={} elapsed_ms={}",
+                decoded.is_some(),
+                t.elapsed().as_millis()
+            ));
+            let _ = tx.send(decoded);
+            wake_ctx.request_repaint();
+        });
+        art.pending_reports = Some(rx);
+        crate::log::debug(format!(
+            "office art fast load elapsed_ms={} shell={}",
+            started.elapsed().as_millis(),
+            art.shell.is_some()
+        ));
+        Some(art)
+    }
+
+    pub(in crate::app) fn poll_background_reports(&mut self, ctx: &Context) -> bool {
+        let Some(rx) = self.pending_reports.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Some(decoded)) => {
+                self.pending_reports = None;
+                self.reports = Some(ReportArt::upload(ctx, decoded));
+                true
+            }
+            Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending_reports = None;
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    #[cfg(test)]
     pub(in crate::app) fn load(ctx: &Context) -> Option<Self> {
-        Self::load_from_with_reports(ctx, BASE_BYTES, &SEATS, REPORT_META_BYTES, REPORT_PAGES)
+        let mut art =
+            Self::load_from_with_reports(ctx, BASE_BYTES, &SEATS, REPORT_META_BYTES, REPORT_PAGES)?;
+        art.shell = ShellArt::load_from(
+            ctx,
+            SHELL_META_BYTES,
+            SHELL_LEAD_SIP_BYTES,
+            SHELL_ROOMBA_BYTES,
+            SHELL_COFFEE_BYTES,
+            SHELL_PIZZA_BYTES,
+            SHELL_MOON_BYTES,
+        );
+        Some(art)
     }
 
     #[cfg(test)]
@@ -381,12 +774,13 @@ impl Art {
         Self::load_base(ctx, base_bytes, seats, None)
     }
 
+    #[cfg(test)]
     fn load_from_with_reports(
         ctx: &Context,
         base_bytes: &[u8],
         seats: &[SeatSpec<'_>; SEAT_COUNT],
         report_meta: &[u8],
-        report_pages: &[(&str, &[u8])],
+        report_pages: &[(&'static str, &[u8])],
     ) -> Option<Self> {
         let reports = ReportArt::load_from(ctx, report_meta, report_pages);
         Self::load_base(ctx, base_bytes, seats, reports)
@@ -437,15 +831,14 @@ impl Art {
             decoded.push((spec.name, spec.draw_rect, rows, image));
         }
 
-        let base = ctx.load_texture("office-base", base_image, TextureOptions::LINEAR);
+        let base = ctx.load_texture("office-base", base_image, OFFICE_BASE_TEXTURE_OPTIONS);
         let sheets: [SeatArt; SEAT_COUNT] = decoded
             .into_iter()
             .map(|(name, draw_rect, rows, image)| SeatArt {
                 texture: ctx.load_texture(
                     format!("office-sheet-{name}"),
                     image,
-                    // Anti-aliased Cycles Holdout RGBA sheets with transparent padding filter cleanly.
-                    TextureOptions::LINEAR,
+                    OFFICE_SPRITE_TEXTURE_OPTIONS,
                 ),
                 draw_rect,
                 rows,
@@ -458,7 +851,84 @@ impl Art {
             base,
             sheets,
             reports,
+            pending_reports: None,
+            shell: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn has_shell_art(&self) -> bool {
+        self.shell.is_some()
+    }
+
+    pub(in crate::app) fn shell_lead_sip_frame(
+        &self,
+        time_seconds: f64,
+        speed: f32,
+        canvas: Rect,
+    ) -> Option<(AnimationFrame, Rect)> {
+        let shell = self.shell.as_ref()?;
+        Some(
+            shell
+                .lead_sip
+                .frame(time_seconds, speed, shell.lead_sip_frame_ms, canvas),
+        )
+    }
+
+    pub(in crate::app) fn shell_sconce_glow(&self) -> Option<TextureId> {
+        Some(self.shell.as_ref()?.sconce_glow.id())
+    }
+
+    pub(in crate::app) fn shell_roomba_frame(
+        &self,
+        time_seconds: f64,
+        speed: f32,
+        canvas: Rect,
+    ) -> Option<(AnimationFrame, Rect, usize)> {
+        self.shell
+            .as_ref()?
+            .roomba_frame(time_seconds, speed, canvas)
+    }
+
+    pub(in crate::app) fn shell_coffee_prop(
+        &self,
+        canvas: Rect,
+    ) -> Option<(TextureId, Rect, egui::Pos2)> {
+        let shell = self.shell.as_ref()?;
+        let sx = canvas.width() / BASE_SIZE[0] as f32;
+        let sy = canvas.height() / BASE_SIZE[1] as f32;
+        let steam = pos2(
+            canvas.min.x + shell.steam_anchor[0] * sx,
+            canvas.min.y + shell.steam_anchor[1] * sy,
+        );
+        Some((
+            shell.coffee.texture.id(),
+            seat_rect(shell.coffee.dst, canvas),
+            steam,
+        ))
+    }
+
+    pub(in crate::app) fn shell_pizza_prop(&self, canvas: Rect) -> Option<(TextureId, Rect)> {
+        let shell = self.shell.as_ref()?;
+        Some((shell.pizza.texture.id(), seat_rect(shell.pizza.dst, canvas)))
+    }
+
+    pub(in crate::app) fn shell_moon_prop(&self, canvas: Rect) -> Option<(TextureId, Rect)> {
+        let shell = self.shell.as_ref()?;
+        Some((shell.moon.texture.id(), seat_rect(shell.moon.dst, canvas)))
+    }
+
+    pub(in crate::app) fn shell_sconces(&self, canvas: Rect) -> Vec<egui::Pos2> {
+        let Some(shell) = self.shell.as_ref() else {
+            return Vec::new();
+        };
+        let sx = canvas.width() / BASE_SIZE[0] as f32;
+        let sy = canvas.height() / BASE_SIZE[1] as f32;
+        shell
+            .sconces
+            .iter()
+            .map(|p| pos2(canvas.min.x + p[0] * sx, canvas.min.y + p[1] * sy))
+            .collect()
     }
 
     pub(in crate::app) fn has_reports(&self) -> bool {
@@ -478,6 +948,7 @@ impl Art {
         self.reports.as_ref()?.frame_at(seat, frame_index, canvas)
     }
 
+    #[cfg(test)]
     pub(in crate::app) fn report_frame(
         &self,
         seat: usize,
@@ -517,7 +988,7 @@ impl Art {
     }
 }
 
-fn frame_ms(task_count: usize) -> f64 {
+pub(in crate::app) fn frame_ms(task_count: usize) -> f64 {
     match task_count {
         0 => 250.0,
         1 => 150.0,
@@ -586,12 +1057,12 @@ fn rect_in_bounds(draw_rect: [u32; 4]) -> bool {
 
 fn premultiply_srgb(rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba.len());
-    for px in rgba.chunks_exact(4) {
+    for &px in rgba.as_chunks::<4>().0 {
         let a = u16::from(px[3]);
         if a == 0 {
             out.extend_from_slice(&[0, 0, 0, 0]);
         } else if a == 255 {
-            out.extend_from_slice(px);
+            out.extend_from_slice(&px);
         } else {
             out.push(((u16::from(px[0]) * a + 127) / 255) as u8);
             out.push(((u16::from(px[1]) * a + 127) / 255) as u8);
@@ -967,7 +1438,7 @@ mod tests {
             assert_eq!(rows, expected, "wrong workload tiers for {}", seat.name);
             for (row, pixels) in raw.chunks_exact(row_bytes).enumerate() {
                 assert!(
-                    pixels.chunks_exact(4).any(|p| p[3] != 0),
+                    pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0),
                     "empty {} row {row}",
                     seat.name
                 );
@@ -1107,7 +1578,8 @@ mod tests {
         let output = ctx.run(egui::RawInput::default(), |_ctx| {});
         for (id, delta) in &output.textures_delta.set {
             if page_tex_ids.contains(id) {
-                assert_eq!(delta.options, egui::TextureOptions::LINEAR);
+                assert_eq!(delta.options, super::OFFICE_SPRITE_TEXTURE_OPTIONS);
+                assert_eq!(delta.options.mipmap_mode, None);
                 saw_report_pages += 1;
             }
         }
@@ -1178,19 +1650,21 @@ mod tests {
             Rect::from_min_max(pos2(0.0, 0.0), pos2(0.1, 20.0 / 60.0))
         );
 
-        let mut cases: Vec<(&str, Vec<u8>, Vec<(&str, &[u8])>)> = Vec::new();
-        cases.push(("malformed-json", b"{broken".to_vec(), pages.to_vec()));
-        cases.push((
-            "corrupt-page",
-            valid_json.clone(),
-            vec![("page_000.png", b"not-a-png")],
-        ));
-        cases.push(("missing-page", valid_json.clone(), Vec::new()));
-        cases.push((
-            "wrong-page-name",
-            valid_json.clone(),
-            vec![("other.png", page_png.as_slice())],
-        ));
+        type ReportMetaCase<'a> = (&'a str, Vec<u8>, Vec<(&'static str, &'a [u8])>);
+        let mut cases: Vec<ReportMetaCase<'_>> = vec![
+            ("malformed-json", b"{broken".to_vec(), pages.to_vec()),
+            (
+                "corrupt-page",
+                valid_json.clone(),
+                vec![("page_000.png", b"not-a-png")],
+            ),
+            ("missing-page", valid_json.clone(), Vec::new()),
+            (
+                "wrong-page-name",
+                valid_json.clone(),
+                vec![("other.png", page_png.as_slice())],
+            ),
+        ];
 
         let mutate = |label: &'static str, f: fn(&mut serde_json::Value)| {
             let mut value = valid_synthetic_report_meta(100, 60, 2);
@@ -1258,5 +1732,55 @@ mod tests {
                 "{label}: report_frame must return None"
             );
         }
+    }
+
+    #[test]
+    fn office_shell_art_loads_with_linear_sprites_and_base_mipmaps() {
+        let ctx = Context::default();
+        let art = Art::load(&ctx).expect("load embedded office art");
+        assert!(art.has_shell_art());
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 288.0));
+        let mut shell_tex_ids = std::collections::HashSet::new();
+
+        let (lead, lead_rect) = art.shell_lead_sip_frame(0.3, 1.0, canvas).unwrap();
+        assert!(canvas.contains_rect(lead_rect.shrink(-0.01)));
+        shell_tex_ids.insert(lead.texture_id);
+
+        for t in [0.0, 0.125, 1.5, 2.9] {
+            let (rf, rr, depth) = art.shell_roomba_frame(t, 1.0, canvas).unwrap();
+            assert!(depth <= SEAT_COUNT);
+            assert!(canvas.contains_rect(rr.shrink(-0.01)));
+            shell_tex_ids.insert(rf.texture_id);
+        }
+
+        let (coffee_id, coffee_rect, steam) = art.shell_coffee_prop(canvas).unwrap();
+        let (pizza_id, pizza_rect) = art.shell_pizza_prop(canvas).unwrap();
+        let (moon_id, moon_rect) = art.shell_moon_prop(canvas).unwrap();
+        let glow_id = art.shell_sconce_glow().unwrap();
+        assert!(canvas.contains_rect(coffee_rect.shrink(-0.01)));
+        assert!(canvas.contains(steam));
+        assert!(canvas.contains_rect(pizza_rect.shrink(-0.01)));
+        assert!(canvas.contains_rect(moon_rect.shrink(-0.01)));
+        assert_eq!(art.shell_sconces(canvas).len(), 2);
+        shell_tex_ids.extend([coffee_id, pizza_id, moon_id, glow_id]);
+
+        let base_id = art.base_texture_id();
+        let output = ctx.run(egui::RawInput::default(), |_| {});
+        let mut saw_shell = 0usize;
+        let mut saw_base = false;
+        for (id, delta) in &output.textures_delta.set {
+            if *id == base_id {
+                assert_eq!(delta.options, super::OFFICE_BASE_TEXTURE_OPTIONS);
+                assert_eq!(delta.options.mipmap_mode, Some(egui::TextureFilter::Linear));
+                saw_base = true;
+            }
+            if shell_tex_ids.contains(id) {
+                assert_eq!(delta.options, super::OFFICE_SPRITE_TEXTURE_OPTIONS);
+                assert_eq!(delta.options.mipmap_mode, None);
+                saw_shell += 1;
+            }
+        }
+        assert!(saw_base);
+        assert_eq!(saw_shell, shell_tex_ids.len());
     }
 }

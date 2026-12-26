@@ -12,18 +12,36 @@ Normal users should let the plugin install and launch the companion.
 
 ## Studio Row (this fork)
 
-The native office starts in **All projects** mode. Right-click and use
-**Office view** to show just one open project, including all its sessions.
-This filter is local to the window and independent of the preset target.
-If the last session in that project closes, the view returns to All projects.
+The native office starts in **All projects** (`全部项目`) mode with a fully
+localized Chinese UI (bottom status bar, hover tooltips, office scope picker,
+and right-click controls popup). Right-click and use **显示范围** to show just
+one open project, including all its sessions. This filter is local to the
+window and independent of the preset target. If the last session in that
+project closes, the view returns to `全部项目`.
 
 Seven residents keep their desks. Each reported task adds to its resident's
-workload. A badge shows the exact reported count starting at ×2. Animation
-tiers are rest, normal, two, three, and four or more tasks. Hover over a
-character for the source projects, sessions and available model details.
-Only tasks published by the plugin count; the office does not infer hidden
-orchestrator activity. Guest agents, including ACP, occupy up to four
-separate seats. The title shows the number of additional guests.
+workload. Working seats display compact Chinese overhead role nameplates
+(`总控 / 视觉 / 圆桌 / 顾问 / 设计 / 调研 / 研发 / 外援1–4`, using a system CJK
+fallback font loaded asynchronously at startup), and a badge shows the exact
+reported count starting at ×2. Animation tiers are rest, normal, two, three,
+and four or more tasks. Hover over a character for the source projects,
+sessions and available model details. Only tasks published by the plugin count;
+the office does not infer hidden orchestrator activity. Guest agents, including
+ACP, occupy up to four separate seats. The title shows the number of additional
+guests.
+
+On Unix, the companion also watches `opencode-pty` and non-interactive shell
+children of live OpenCode sessions without changing the shared state format.
+When a long-running shell command is active, the idle orchestrator sips coffee
+with an elapsed timer badge, idle hall residents stay calmly resting, a mini
+robot vacuum cruises the central rug, and time-lapse props appear at 5, 15, and
+30 minutes (steaming desk coffee, open pizza box, and a night window with moon
+and smooth sconce glow). The opaque room base uses trilinear mipmaps, RGBA
+sprites stay linear without mipmap halos, the report atlas decodes in the
+background, and repaints are scheduled on demand. The ~12 MB legacy JPEG grid
+is gated behind the optional `--features legacy-grid` flag. Blender tooling
+lives under `tools/blender/` and the macOS smoke script at
+`scripts/office-smoke.sh`.
 
 When a task leaves a live project's active list, its character takes a folder
 to the orchestrator and returns to the desk. The trip takes about five seconds

@@ -39,27 +39,34 @@ struct NiriLayout {
     tile_pos_in_workspace_view: Option<[f64; 2]>,
 }
 
-pub fn retry_move_current_window(
-    socket: String,
-    pid: u32,
-    generation: u64,
-    current_generation: Arc<AtomicU64>,
-    position: String,
-    target_position: Option<[f32; 2]>,
-    screen: [f32; 2],
-    win_size: [f32; 2],
-) {
+pub struct MoveWindowRequest {
+    pub socket: String,
+    pub pid: u32,
+    pub generation: u64,
+    pub current_generation: Arc<AtomicU64>,
+    pub position: String,
+    pub target_position: Option<[f32; 2]>,
+    pub screen: [f32; 2],
+    pub win_size: [f32; 2],
+}
+
+pub fn retry_move_current_window(req: MoveWindowRequest) {
     for _ in 0..6 {
         std::thread::sleep(Duration::from_millis(150));
-        if current_generation.load(Ordering::Relaxed) != generation {
+        if req.current_generation.load(Ordering::Relaxed) != req.generation {
             return;
         }
-        let Some((id, delta)) =
-            resolve_move(&socket, pid, &position, target_position, screen, win_size)
-        else {
+        let Some((id, delta)) = resolve_move(
+            &req.socket,
+            req.pid,
+            &req.position,
+            req.target_position,
+            req.screen,
+            req.win_size,
+        ) else {
             continue;
         };
-        if move_window(&socket, &id, delta).is_ok() {
+        if move_window(&req.socket, &id, delta).is_ok() {
             return;
         }
     }

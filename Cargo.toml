@@ -8,6 +8,10 @@ description = "Desktop companion for oh-my-opencode-slim - shows active agent GI
 name = "oh-my-opencode-slim-companion"
 path = "src/main.rs"
 
+[features]
+default = []
+legacy-grid = []
+
 [dependencies]
 eframe = { version = "0.29", default-features = true }
 egui = "0.29"

@@ -241,6 +241,10 @@ impl Office {
         self.reports.report_time(seat)
     }
 
+    pub(super) fn has_active_report(&self) -> bool {
+        (1..SEAT_COUNT).any(|seat| self.report_time(seat).is_some())
+    }
+
     pub(super) fn reset_reports(&mut self) {
         self.reports.reset();
     }

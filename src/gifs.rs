@@ -22,20 +22,41 @@ pub struct AnimationFrame {
 impl Gifs {
     pub fn new() -> Self {
         let mut sheets: HashMap<&'static str, &'static [u8]> = HashMap::new();
-        sheets.insert("council", include_bytes!("../animations/council.jpg"));
-        sheets.insert("councillor", include_bytes!("../animations/council.jpg"));
-        sheets.insert("designer", include_bytes!("../animations/designer.jpg"));
-        sheets.insert("explorer", include_bytes!("../animations/explorer.jpg"));
-        sheets.insert("fixer", include_bytes!("../animations/fixer.jpg"));
-        sheets.insert("input", include_bytes!("../animations/question.jpg"));
-        sheets.insert("intro", include_bytes!("../animations/intro.jpg"));
-        sheets.insert("observer", include_bytes!("../animations/observer.jpg"));
-        sheets.insert("oracle", include_bytes!("../animations/oracle.jpg"));
-        sheets.insert(
-            "orchestrator",
-            include_bytes!("../animations/orchestrator.jpg"),
-        );
-        sheets.insert("unknown", include_bytes!("../animations/unknown.jpg"));
+        #[cfg(feature = "legacy-grid")]
+        {
+            sheets.insert("council", include_bytes!("../animations/council.jpg"));
+            sheets.insert("councillor", include_bytes!("../animations/council.jpg"));
+            sheets.insert("designer", include_bytes!("../animations/designer.jpg"));
+            sheets.insert("explorer", include_bytes!("../animations/explorer.jpg"));
+            sheets.insert("fixer", include_bytes!("../animations/fixer.jpg"));
+            sheets.insert("input", include_bytes!("../animations/question.jpg"));
+            sheets.insert("intro", include_bytes!("../animations/intro.jpg"));
+            sheets.insert("observer", include_bytes!("../animations/observer.jpg"));
+            sheets.insert("oracle", include_bytes!("../animations/oracle.jpg"));
+            sheets.insert(
+                "orchestrator",
+                include_bytes!("../animations/orchestrator.jpg"),
+            );
+            sheets.insert("unknown", include_bytes!("../animations/unknown.jpg"));
+        }
+        #[cfg(not(feature = "legacy-grid"))]
+        {
+            for name in [
+                "council",
+                "councillor",
+                "designer",
+                "explorer",
+                "fixer",
+                "input",
+                "intro",
+                "observer",
+                "oracle",
+                "orchestrator",
+                "unknown",
+            ] {
+                sheets.insert(name, &[]);
+            }
+        }
         Self {
             sheets,
             textures: HashMap::new(),
@@ -65,6 +86,9 @@ impl Gifs {
             return Some(());
         }
         let bytes = *self.sheets.get(name)?;
+        if bytes.is_empty() {
+            return None;
+        }
         let started = std::time::Instant::now();
         match decode_sprite_sheet(bytes) {
             Ok(image) => {
@@ -166,11 +190,20 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "legacy-grid")]
     #[test]
     fn unknown_animation_is_distinct_from_observer() {
         let gifs = Gifs::new();
 
         assert_ne!(gifs.sheets["unknown"], gifs.sheets["observer"]);
+    }
+
+    #[cfg(not(feature = "legacy-grid"))]
+    #[test]
+    fn legacy_grid_disabled_by_default_keeps_role_resolution() {
+        let gifs = Gifs::new();
+        assert!(gifs.sheets["fixer"].is_empty());
+        assert_eq!(gifs.resolve_name("fixer", "default"), "fixer");
     }
 
     #[test]

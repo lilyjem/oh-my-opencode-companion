@@ -2,11 +2,25 @@ use eframe::egui;
 
 use super::office::art::{Art, BASE_SIZE, DRAW_ORDER};
 use super::office::{matching_detail, Office, Seat, SEAT_COUNT};
+use super::shell_watch::{ShellActivity, ShellStage};
 use super::{
-    agent_detail_tooltip, attention_stroke, paint_outline, paint_title_strip, project_display_name,
-    surface_rect, waiting_outline_rect,
+    agent_detail_tooltip, agent_display_name, attention_stroke, paint_outline, paint_title_strip,
+    project_display_name, surface_rect, waiting_outline_rect,
 };
 use crate::state::SessionInfo;
+
+pub(super) struct OfficeRenderParams<'a> {
+    pub(super) sessions: &'a [SessionInfo],
+    pub(super) project: Option<&'a str>,
+    pub(super) office: &'a Office,
+    pub(super) art: &'a Art,
+    pub(super) shell: &'a ShellActivity,
+    pub(super) current_size: f32,
+    pub(super) speed: f32,
+    pub(super) time_seconds: f64,
+    pub(super) win_w: f32,
+    pub(super) win_h: f32,
+}
 
 // Head positions in seat order on the 1500x1200 base canvas. Crops include
 // shadows and neighboring furniture, so cues and hit boxes use these anchors.
@@ -198,7 +212,7 @@ pub(super) fn seat_hover_text(
     sessions: &[SessionInfo],
 ) -> Option<String> {
     if !seat.is_active() {
-        return seat.agent.clone();
+        return seat.agent.as_deref().map(agent_display_name);
     }
     let mut projects = std::collections::BTreeMap::<&str, Vec<String>>::new();
     for &index in &seat.source_indices {
@@ -206,7 +220,12 @@ pub(super) fn seat_hover_text(
         let session = sessions.get(publisher)?;
         let mut text = matching_detail(session, task)
             .map(agent_detail_tooltip)
-            .or_else(|| session.active_agents.get(task).cloned())?;
+            .or_else(|| {
+                session
+                    .active_agents
+                    .get(task)
+                    .map(|agent| agent_display_name(agent))
+            })?;
         if sessions.len() > 1 {
             text = format!("{} · {text}", session.session_id);
         }
@@ -233,29 +252,157 @@ fn waiting_title(s: &SessionInfo, others: usize, title: &str) -> String {
         format!(" (+{others})")
     };
     format!(
-        "Needs input{more}: {} · {} | {title}",
+        "等待输入{more}：{} · {} | {title}",
         project_display_name(&s.cwd),
         s.session_id
     )
 }
 
+fn paint_coffee_steam(
+    painter: &egui::Painter,
+    origin: egui::Pos2,
+    canvas_w: f32,
+    time_seconds: f64,
+    speed: f32,
+) {
+    let scale = canvas_w / BASE_SIZE[0] as f32;
+    let speed = f64::from(crate::gifs::normalized_speed(speed));
+    let stroke_w = (canvas_w * 0.0026).clamp(0.6, 1.1);
+    let rise = 34.0 * scale;
+    let sway = 5.5 * scale;
+    for i in 0..3 {
+        let phase = (time_seconds * 0.50 * speed + i as f64 * 0.33).rem_euclid(1.0) as f32;
+        let alpha = ((phase * std::f32::consts::PI).sin() * 92.0).clamp(0.0, 92.0) as u8;
+        if alpha < 6 {
+            continue;
+        }
+        let x_offset = (i as f32 - 1.0) * 5.0 * scale;
+        let base_y = origin.y - phase * rise * 0.42;
+        let mut pts = Vec::with_capacity(7);
+        for step in 0..=6 {
+            let t = step as f32 / 6.0;
+            let wave = (t * 4.2 + phase * std::f32::consts::TAU + i as f32 * 1.4).sin()
+                * sway
+                * (0.4 + 0.6 * t);
+            pts.push(egui::pos2(
+                origin.x + x_offset + wave,
+                base_y - t * rise * 0.68,
+            ));
+        }
+        painter.add(egui::Shape::line(
+            pts,
+            egui::Stroke::new(
+                stroke_w,
+                egui::Color32::from_rgba_unmultiplied(255, 250, 242, alpha),
+            ),
+        ));
+    }
+}
+
+fn paint_shell_overhead_badge(
+    painter: &egui::Painter,
+    canvas: egui::Rect,
+    shell: &ShellActivity,
+    current_size: f32,
+    time_seconds: f64,
+    speed: f32,
+) {
+    let overtime = shell.stage() == ShellStage::Overtime;
+    let prefix = if overtime { "加班" } else { "终端" };
+    let text = if current_size <= 90.0 {
+        prefix.to_string()
+    } else {
+        format!(
+            "{prefix} {}",
+            ShellActivity::format_elapsed(shell.max_elapsed_secs)
+        )
+    };
+    let font_size = (current_size * 0.072).clamp(7.0, 13.0);
+    let font = egui::FontId::proportional(font_size);
+    let speed = f64::from(crate::gifs::normalized_speed(speed));
+    let pulse = (0.5 + 0.5 * (time_seconds * 3.0 * speed).sin()) as f32;
+    let base_accent = if overtime {
+        egui::Color32::from_rgb(255, 210, 105)
+    } else {
+        egui::Color32::from_rgb(82, 229, 206)
+    };
+    let dot_color = egui::Color32::from_rgba_unmultiplied(
+        base_accent.r(),
+        base_accent.g(),
+        base_accent.b(),
+        (150.0 + 105.0 * pulse) as u8,
+    );
+    let label = painter.layout_no_wrap(text, font, egui::Color32::from_rgb(255, 247, 234));
+    let bounds = galley_visual_bounds(&label);
+    let pad_x = (current_size * 0.032).clamp(2.8, 5.5);
+    let pad_y = (current_size * 0.022).clamp(1.8, 3.4);
+    let pointer_h = (current_size * 0.02).clamp(1.5, 3.0);
+    let pointer_half_w = (pointer_h * 0.9).clamp(1.5, 2.8);
+    let dot_r = (current_size * 0.017).clamp(1.4, 2.4);
+    let dot_gap = (current_size * 0.022).clamp(2.0, 3.5);
+    let content_w = dot_r * 2.0 + dot_gap + label.size().x;
+    let content_h = bounds.height().max(font_size * 0.85);
+    let pill_size = egui::vec2(content_w + pad_x * 2.0, content_h + pad_y * 2.0);
+    let (pill, pointer_x) = overhead_badge_rect(canvas, 0, pill_size, pointer_h);
+    let rounding = (pill.height() * 0.42).clamp(3.0, 5.5);
+    let bg = egui::Color32::from_rgba_unmultiplied(36, 42, 48, 232);
+    let stroke = egui::Stroke::new(
+        0.85_f32,
+        egui::Color32::from_rgba_unmultiplied(
+            base_accent.r(),
+            base_accent.g(),
+            base_accent.b(),
+            200,
+        ),
+    );
+    painter.rect_filled(
+        pill.translate(egui::vec2(0.0, 1.0)),
+        rounding,
+        egui::Color32::from_black_alpha(80),
+    );
+    painter.rect(pill, rounding, bg, stroke);
+    painter.add(egui::epaint::Shape::convex_polygon(
+        vec![
+            egui::pos2(pointer_x - pointer_half_w, pill.bottom() - 0.5),
+            egui::pos2(pointer_x + pointer_half_w, pill.bottom() - 0.5),
+            egui::pos2(pointer_x, pill.bottom() + pointer_h),
+        ],
+        bg,
+        egui::Stroke::NONE,
+    ));
+    let center_y = pill.center().y;
+    let cursor_x = pill.left() + pad_x;
+    painter.circle_filled(egui::pos2(cursor_x + dot_r, center_y), dot_r, dot_color);
+    let text_pos = egui::pos2(
+        cursor_x + dot_r * 2.0 + dot_gap,
+        center_y - bounds.center().y,
+    );
+    painter.galley(text_pos, label, egui::Color32::from_rgb(255, 247, 234));
+}
+
 pub(super) fn render_office_session(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
-    sessions: &[SessionInfo],
-    project: Option<&str>,
-    office: &Office,
-    art: &Art,
-    current_size: f32,
-    speed: f32,
-    time_seconds: f64,
-    win_w: f32,
-    win_h: f32,
+    params: OfficeRenderParams<'_>,
 ) {
+    let OfficeRenderParams {
+        sessions,
+        project,
+        office,
+        art,
+        shell,
+        current_size,
+        speed,
+        time_seconds,
+        win_w,
+        win_h,
+    } = params;
     let surface = surface_rect(win_w, win_h);
     let canvas = art.base_rect(surface);
     let sheets = art.sheets();
     let seats = office.seats();
+    let shell_running = shell.is_running();
+    let shell_stage = shell.stage();
 
     {
         let painter = ui.painter();
@@ -266,6 +413,18 @@ pub(super) fn render_office_session(
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
+
+        // Stage 3 (>= 30m): twilight night sky + crescent moon behind Holdout window mullions.
+        if shell_stage >= ShellStage::Overtime {
+            if let Some((moon_tex, moon_rect)) = art.shell_moon_prop(canvas) {
+                painter.image(
+                    moon_tex,
+                    moon_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+        }
 
         // DRAW_ORDER is camera depth; seat order still indexes sheets and anchors.
         // Derive the handover lead frame from the same integer seat frame to avoid float drift.
@@ -282,7 +441,17 @@ pub(super) fn render_office_session(
                 None
             }
         });
+        let roomba = if shell_running && reporter.is_none() {
+            art.shell_roomba_frame(time_seconds, speed, canvas)
+        } else {
+            None
+        };
         let draw_replacements = |gap: usize| {
+            if let Some((frame, rect, depth)) = roomba {
+                if depth == gap {
+                    painter.image(frame.texture_id, rect, frame.uv, egui::Color32::WHITE);
+                }
+            }
             if let Some((frame, rect, depth)) = lead {
                 if depth == gap {
                     painter.image(frame.texture_id, rect, frame.uv, egui::Color32::WHITE);
@@ -295,25 +464,83 @@ pub(super) fn render_office_session(
             }
         };
 
+        let draw_desk_props = || {
+            if shell_stage >= ShellStage::Coffee {
+                if let Some((coffee_tex, coffee_rect, steam_origin)) = art.shell_coffee_prop(canvas)
+                {
+                    painter.image(
+                        coffee_tex,
+                        coffee_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                    paint_coffee_steam(painter, steam_origin, canvas.width(), time_seconds, speed);
+                }
+            }
+            if shell_stage >= ShellStage::Pizza {
+                if let Some((pizza_tex, pizza_rect)) = art.shell_pizza_prop(canvas) {
+                    painter.image(
+                        pizza_tex,
+                        pizza_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+            }
+        };
+
         for (gap, &seat_index) in DRAW_ORDER.iter().enumerate() {
             draw_replacements(gap);
             let seat = &seats[seat_index];
-            if seat.agent.is_none()
-                || reporter.is_some_and(|(s, _, _)| s == seat_index)
-                || (seat_index == 0 && lead.is_some())
-            {
+            if seat.agent.is_none() {
                 continue;
             }
-            let sheet = &sheets[seat_index];
-            let frame = sheet.frame(time_seconds, speed, seat.source_indices.len());
-            painter.image(
-                frame.texture_id,
-                sheet.rect(canvas),
-                frame.uv,
-                egui::Color32::WHITE,
-            );
+            let skipped = reporter.is_some_and(|(s, _, _)| s == seat_index)
+                || (seat_index == 0 && lead.is_some());
+            if !skipped {
+                let shell_swap = if shell_running && !seat.is_active() && seat_index == 0 {
+                    art.shell_lead_sip_frame(time_seconds, speed, canvas)
+                } else {
+                    None
+                };
+                if let Some((frame, rect)) = shell_swap {
+                    painter.image(frame.texture_id, rect, frame.uv, egui::Color32::WHITE);
+                } else {
+                    let sheet = &sheets[seat_index];
+                    let frame = sheet.frame(time_seconds, speed, seat.source_indices.len());
+                    painter.image(
+                        frame.texture_id,
+                        sheet.rect(canvas),
+                        frame.uv,
+                        egui::Color32::WHITE,
+                    );
+                }
+            }
+            if seat_index == 0 {
+                draw_desk_props();
+            }
         }
         draw_replacements(DRAW_ORDER.len());
+
+        // Stage 3 (>= 30m): cozy indigo dusk veil + smooth radial wall-sconce glow texture.
+        if shell_stage >= ShellStage::Overtime {
+            painter.rect_filled(
+                canvas,
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(18, 24, 62, 46),
+            );
+            if let Some(glow_tex) = art.shell_sconce_glow() {
+                let glow_scale = canvas.width() / BASE_SIZE[0] as f32;
+                let breathe = 0.92 + 0.08 * (time_seconds * 1.4).sin() as f32;
+                let half = 78.0_f32 * glow_scale * breathe;
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                for sconce in art.shell_sconces(canvas) {
+                    let rect =
+                        egui::Rect::from_center_size(sconce, egui::vec2(half * 2.0, half * 2.0));
+                    painter.image(glow_tex, rect, uv, egui::Color32::WHITE);
+                }
+            }
+        }
 
         // Draw cues after every sprite so overlapping crops cannot hide them.
         // Idle residents keep a subtle hollow ring; working seats show a compact Chinese nameplate.
@@ -324,6 +551,17 @@ pub(super) fn render_office_session(
                 continue;
             }
             if !seat.is_active() {
+                if seat_index == 0 && shell_running {
+                    paint_shell_overhead_badge(
+                        painter,
+                        canvas,
+                        shell,
+                        current_size,
+                        time_seconds,
+                        speed,
+                    );
+                    continue;
+                }
                 let marker = head_marker(canvas, seat_index);
                 painter.circle_filled(marker, radius + 1.0, egui::Color32::from_black_alpha(150));
                 painter.circle_stroke(
@@ -412,7 +650,11 @@ pub(super) fn render_office_session(
             egui::Sense::hover(),
         );
         if response.hovered() {
-            if let Some(text) = seat_hover_text(office, seat, sessions) {
+            if seat_index == 0 && !seat.is_active() && shell_running {
+                if let Some(text) = shell.hover_text() {
+                    response.on_hover_text(text);
+                }
+            } else if let Some(text) = seat_hover_text(office, seat, sessions) {
                 response.on_hover_text(text);
             }
         }
@@ -426,7 +668,20 @@ pub(super) fn render_office_session(
     let title = match (project, sessions) {
         (Some(cwd), _) => project_display_name(cwd),
         (None, [only]) => project_display_name(&only.cwd),
-        (None, _) => format!("All projects · {} sessions", sessions.len()),
+        (None, _) => format!("全部项目 · {} 个会话", sessions.len()),
+    };
+    let title = if shell_running && seats[0].is_active() {
+        let prefix = if shell_stage == ShellStage::Overtime {
+            "加班"
+        } else {
+            "终端"
+        };
+        format!(
+            "{title} · {prefix} {}",
+            ShellActivity::format_elapsed(shell.max_elapsed_secs)
+        )
+    } else {
+        title
     };
     let title = if let Some(s) = waiting {
         let rect = egui::Rect::from_min_max(
@@ -473,8 +728,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            super::waiting_title(&s, 2, "All projects"),
-            "Needs input (+2): alpha · child-2 | All projects"
+            super::waiting_title(&s, 2, "全部项目"),
+            "等待输入 (+2)：alpha · child-2 | 全部项目"
         );
     }
 
@@ -485,9 +740,8 @@ mod tests {
             vec2(super::BASE_SIZE[0] as f32, super::BASE_SIZE[1] as f32),
         );
         let mut rects: Vec<Rect> = Vec::new();
-        for index in 0..SEAT_COUNT {
+        for (index, anchor) in HEAD_ANCHORS.iter().enumerate() {
             let rect = head_rect(full, index);
-            let anchor = HEAD_ANCHORS[index];
             assert!((rect.center().x - anchor[0]).abs() < 1e-3);
             assert!((rect.center().y - anchor[1]).abs() < 1e-3);
             assert!(full.contains_rect(rect));
@@ -515,9 +769,8 @@ mod tests {
         for &width in &[240.0_f32, 360.0, 480.0, 600.0] {
             let canvas = Rect::from_min_size(pos2(10.0, 20.0), vec2(width, width * 4.0 / 5.0));
             let scale = width / super::BASE_SIZE[0] as f32;
-            for index in 0..SEAT_COUNT {
+            for (index, anchor) in HEAD_ANCHORS.iter().enumerate() {
                 let rect = head_rect(canvas, index);
-                let anchor = HEAD_ANCHORS[index];
                 let center = pos2(10.0 + anchor[0] * scale, 20.0 + anchor[1] * scale);
                 assert!((rect.center() - center).length() < 1e-3);
                 assert!((rect.width() - head_half_base(index) * 2.0 * scale).abs() < 1e-3);
@@ -584,11 +837,12 @@ mod tests {
         }
     }
 
-    fn render_frame(
+    fn render_frame_with_shell(
         ctx: &eframe::egui::Context,
         sessions: &[super::SessionInfo],
         office: &super::Office,
         art: &super::Art,
+        shell: &super::ShellActivity,
         time_seconds: f64,
     ) -> (
         Vec<(eframe::egui::TextureId, Rect, Rect)>,
@@ -606,15 +860,18 @@ mod tests {
                 super::render_office_session(
                     ui,
                     ctx,
-                    sessions,
-                    None,
-                    office,
-                    art,
-                    120.0,
-                    1.0,
-                    time_seconds,
-                    360.0,
-                    288.0,
+                    super::OfficeRenderParams {
+                        sessions,
+                        project: None,
+                        office,
+                        art,
+                        shell,
+                        current_size: 120.0,
+                        speed: 1.0,
+                        time_seconds,
+                        win_w: 360.0,
+                        win_h: 288.0,
+                    },
                 );
             });
         });
@@ -624,6 +881,27 @@ mod tests {
             collect_meshes_and_texts(&clipped.shape, &mut meshes, &mut texts);
         }
         (meshes, texts, canvas)
+    }
+
+    fn render_frame(
+        ctx: &eframe::egui::Context,
+        sessions: &[super::SessionInfo],
+        office: &super::Office,
+        art: &super::Art,
+        time_seconds: f64,
+    ) -> (
+        Vec<(eframe::egui::TextureId, Rect, Rect)>,
+        Vec<String>,
+        Rect,
+    ) {
+        render_frame_with_shell(
+            ctx,
+            sessions,
+            office,
+            art,
+            &super::ShellActivity::default(),
+            time_seconds,
+        )
     }
 
     fn expected_draw_list(
@@ -795,7 +1073,7 @@ mod tests {
         assert!(texts.iter().any(|t| t == "研发"), "texts={texts:?}");
         assert!(texts.iter().any(|t| t == "×4"), "texts={texts:?}");
         assert!(
-            texts.iter().any(|t| t.contains("Needs input: proj · s1")),
+            texts.iter().any(|t| t.contains("等待输入：proj · s1")),
             "texts={texts:?}"
         );
         assert_eq!(
@@ -1149,5 +1427,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shell_running_switches_idle_lead_to_sip_adds_roomba_and_stage_props() {
+        let ctx = eframe::egui::Context::default();
+        super::super::fonts::install_cjk_fallback(&ctx);
+        let art = super::Art::load(&ctx).expect("load embedded office art");
+        let idle = vec![test_session("s1", "idle", &[], &[])];
+        let mut office = super::Office::new();
+        office.update_sessions(&idle, None);
+
+        let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 288.0));
+        let lead_sip_tex = art
+            .shell_lead_sip_frame(0.3, 1.0, full)
+            .unwrap()
+            .0
+            .texture_id;
+        let roomba_tex = art.shell_roomba_frame(0.3, 1.0, full).unwrap().0.texture_id;
+        let coffee_tex = art.shell_coffee_prop(full).unwrap().0;
+        let pizza_tex = art.shell_pizza_prop(full).unwrap().0;
+        let moon_tex = art.shell_moon_prop(full).unwrap().0;
+        let glow_tex = art.shell_sconce_glow().unwrap();
+
+        let shell_at = |secs: u64| super::ShellActivity {
+            commands: vec![super::super::shell_watch::ShellCommand {
+                label: "xcodebuild".into(),
+                elapsed_secs: secs,
+            }],
+            max_elapsed_secs: secs,
+        };
+
+        // Stage Active (30s): Mira sips, idle residents keep resting sheets, Roomba visible.
+        let (meshes, texts, _) =
+            render_frame_with_shell(&ctx, &idle, &office, &art, &shell_at(30), 0.3);
+        let has = |tex| meshes.iter().any(|(id, _, _)| *id == tex);
+        assert!(has(lead_sip_tex));
+        assert!(has(roomba_tex));
+        for seat in 1..=6 {
+            let idle_tex = art.sheets()[seat].frame(0.3, 1.0, 0).texture_id;
+            assert!(has(idle_tex), "idle resident {seat} should keep resting");
+        }
+        assert!(!has(coffee_tex));
+        assert!(!has(pizza_tex));
+        assert!(!has(moon_tex));
+        assert!(!has(glow_tex));
+        assert!(texts.iter().any(|t| t == "终端 00:30"), "texts={texts:?}");
+
+        // Stage Coffee (360s)
+        let (meshes, _, _) =
+            render_frame_with_shell(&ctx, &idle, &office, &art, &shell_at(360), 0.3);
+        assert!(meshes.iter().any(|(id, _, _)| *id == coffee_tex));
+        assert!(!meshes.iter().any(|(id, _, _)| *id == pizza_tex));
+        assert!(!meshes.iter().any(|(id, _, _)| *id == moon_tex));
+
+        // Stage Pizza (960s)
+        let (meshes, _, _) =
+            render_frame_with_shell(&ctx, &idle, &office, &art, &shell_at(960), 0.3);
+        assert!(meshes.iter().any(|(id, _, _)| *id == coffee_tex));
+        assert!(meshes.iter().any(|(id, _, _)| *id == pizza_tex));
+        assert!(!meshes.iter().any(|(id, _, _)| *id == moon_tex));
+
+        // Stage Overtime (1900s): moon + smooth sconce glow texture.
+        let (meshes, texts, _) =
+            render_frame_with_shell(&ctx, &idle, &office, &art, &shell_at(1900), 0.3);
+        assert!(meshes.iter().any(|(id, _, _)| *id == coffee_tex));
+        assert!(meshes.iter().any(|(id, _, _)| *id == pizza_tex));
+        assert!(meshes.iter().any(|(id, _, _)| *id == moon_tex));
+        assert!(meshes.iter().any(|(id, _, _)| *id == glow_tex));
+        assert!(texts.iter().any(|t| t == "加班 31:40"), "texts={texts:?}");
+
+        // During an active report trip, Roomba yields the carpet.
+        let fixer_busy = vec![test_session("s1", "busy", &["fixer"], &["f1"])];
+        office.update_sessions(&fixer_busy, None);
+        office.update_sessions(&idle, None);
+        assert!(!office.advance_reports(0.0, 1.0));
+        let (meshes, _, _) =
+            render_frame_with_shell(&ctx, &idle, &office, &art, &shell_at(30), 0.3);
+        assert!(!meshes.iter().any(|(id, _, _)| *id == roomba_tex));
     }
 }

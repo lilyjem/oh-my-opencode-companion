@@ -28,7 +28,7 @@ fn scope_entries(sessions: &[SessionInfo]) -> Vec<ScopeEntry> {
 
 fn selected_scope_label(entries: &[ScopeEntry], office_project: Option<&str>) -> String {
     match office_project {
-        None => "All projects".to_string(),
+        None => "全部项目".to_string(),
         Some(cwd) => entries
             .iter()
             .find(|entry| entry.cwd == cwd)
@@ -45,14 +45,14 @@ pub(super) fn picker(
     let entries = scope_entries(sessions);
     let selected = selected_scope_label(&entries, office_project.as_deref());
     ui.horizontal(|ui| {
-        ui.label("Office view");
+        ui.label("显示范围");
         let combo = egui::ComboBox::from_id_salt("companion-office-scope")
             .selected_text(selected)
             .width(ui.available_width())
             .truncate()
             .show_ui(ui, |ui| {
                 if ui
-                    .selectable_label(office_project.is_none(), "All projects")
+                    .selectable_label(office_project.is_none(), "全部项目")
                     .clicked()
                 {
                     *office_project = None;
@@ -127,7 +127,7 @@ mod tests {
             session("two", "/two/app", "busy", &["fixer"]),
         ];
         let entries = scope_entries(&sessions);
-        assert_eq!(selected_scope_label(&entries, None), "All projects");
+        assert_eq!(selected_scope_label(&entries, None), "全部项目");
         assert_eq!(selected_scope_label(&entries, Some("/one/app")), "/one/app");
         assert_eq!(selected_scope_label(&entries, Some("/two/app")), "/two/app");
         assert_eq!(
