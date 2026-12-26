@@ -27,18 +27,26 @@ const HEAD_HALF_BASE: f32 = 38.0;
 const ORCHESTRATOR_HEAD_HALF_BASE: f32 = 80.0;
 
 const SEAT_LABELS_ZH: [&str; SEAT_COUNT] = [
-    "主控",   // 0: orchestrator
-    "观察者", // 1: observer
-    "议会",   // 2: council
-    "先知",   // 3: oracle
-    "设计师", // 4: designer
-    "探索者", // 5: explorer
-    "修复者", // 6: fixer
-    "外援1",  // 7: acp1
-    "外援2",  // 8: acp2
-    "外援3",  // 9: acp3
-    "外援4",  // 10: acp4
+    "总控",  // 0: orchestrator
+    "视觉",  // 1: observer
+    "圆桌",  // 2: council
+    "顾问",  // 3: oracle
+    "设计",  // 4: designer
+    "调研",  // 5: explorer
+    "研发",  // 6: fixer
+    "外援1", // 7: acp1
+    "外援2", // 8: acp2
+    "外援3", // 9: acp3
+    "外援4", // 10: acp4
 ];
+
+fn galley_visual_bounds(galley: &egui::Galley) -> egui::Rect {
+    if galley.mesh_bounds.is_positive() && galley.mesh_bounds.height() > 0.0 {
+        galley.mesh_bounds
+    } else {
+        galley.rect
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BadgeAlign {
@@ -124,7 +132,7 @@ fn layout_overhead_badge(
         (count > 1).then(|| painter.layout_no_wrap(format!("×{count}"), font, accent));
 
     let pad_x = (current_size * 0.028).clamp(2.5, 5.0);
-    let pad_y = (current_size * 0.01).clamp(0.8, 2.0);
+    let pad_y = (current_size * 0.022).clamp(1.8, 3.4);
     let pointer_h = (current_size * 0.02).clamp(1.5, 3.0);
     let pointer_half_w = (pointer_h * 0.9).clamp(1.5, 2.8);
     let dot_r = (current_size * 0.015).clamp(1.3, 2.2);
@@ -137,10 +145,12 @@ fn layout_overhead_badge(
     } else {
         content_w += dot_r * 2.0 + dot_gap;
     }
-    let content_h = name_galley
-        .size()
-        .y
-        .max(count_galley.as_ref().map_or(0.0, |g| g.size().y));
+    let name_bounds = galley_visual_bounds(&name_galley);
+    let count_bounds = count_galley.as_deref().map(galley_visual_bounds);
+    let content_h = name_bounds
+        .height()
+        .max(count_bounds.map_or(0.0, |b| b.height()))
+        .max(font_size * 0.85);
     let pill_size = egui::vec2(content_w + pad_x * 2.0, content_h + pad_y * 2.0);
     let (pill, pointer_x) = overhead_badge_rect(canvas, seat_index, pill_size, pointer_h);
 
@@ -372,7 +382,10 @@ pub(super) fn render_office_session(
                 );
                 cursor_x += badge.dot_r * 2.0 + badge.dot_gap;
             }
-            let name_pos = egui::pos2(cursor_x, center_y - badge.name_galley.size().y * 0.5);
+            let name_pos = egui::pos2(
+                cursor_x,
+                center_y - galley_visual_bounds(&badge.name_galley).center().y,
+            );
             let name_w = badge.name_galley.size().x;
             painter.galley(
                 name_pos,
@@ -382,7 +395,7 @@ pub(super) fn render_office_session(
             if let Some(count_galley) = badge.count_galley {
                 let count_pos = egui::pos2(
                     cursor_x + name_w + badge.count_gap,
-                    center_y - count_galley.size().y * 0.5,
+                    center_y - galley_visual_bounds(&count_galley).center().y,
                 );
                 painter.galley(count_pos, count_galley, badge.accent);
             }
@@ -779,7 +792,7 @@ mod tests {
         office.update_sessions(&four, None);
         assert!(!office.advance_reports(2.5, 1.0));
         let (meshes, texts, canvas) = render_frame(&ctx, &four, &office, &art, 0.3);
-        assert!(texts.iter().any(|t| t == "修复者"), "texts={texts:?}");
+        assert!(texts.iter().any(|t| t == "研发"), "texts={texts:?}");
         assert!(texts.iter().any(|t| t == "×4"), "texts={texts:?}");
         assert!(
             texts.iter().any(|t| t.contains("Needs input: proj · s1")),
@@ -796,7 +809,7 @@ mod tests {
         let (after_meshes, after_texts, after_canvas) =
             render_frame(&ctx, &four, &office, &art, 0.3);
         assert!(
-            after_texts.iter().any(|t| t == "修复者"),
+            after_texts.iter().any(|t| t == "研发"),
             "after_texts={after_texts:?}"
         );
         assert!(after_texts.iter().any(|t| t == "×4"));
@@ -963,16 +976,7 @@ mod tests {
     #[test]
     fn seat_chinese_names_cover_all_eleven_seats() {
         let expected = [
-            "主控",
-            "观察者",
-            "议会",
-            "先知",
-            "设计师",
-            "探索者",
-            "修复者",
-            "外援1",
-            "外援2",
-            "外援3",
+            "总控", "视觉", "圆桌", "顾问", "设计", "调研", "研发", "外援1", "外援2", "外援3",
             "外援4",
         ];
         for (seat_index, name) in expected.iter().enumerate() {
@@ -995,26 +999,84 @@ mod tests {
         office.update_sessions(&sessions, None);
 
         let (_, texts, _) = render_frame(&ctx, &sessions, &office, &art, 0.3);
-        for expected in ["主控", "修复者", "×3", "外援1"] {
+        for expected in ["总控", "研发", "×3", "外援1"] {
             assert!(
                 texts.iter().any(|t| t == expected),
                 "missing {expected} in {texts:?}"
             );
         }
         for idle in [
-            "观察者",
-            "议会",
-            "先知",
-            "设计师",
-            "探索者",
-            "外援2",
-            "外援3",
-            "外援4",
+            "视觉", "圆桌", "顾问", "设计", "调研", "外援2", "外援3", "外援4",
         ] {
             assert!(
                 !texts.iter().any(|t| t == idle),
                 "idle seat label {idle} should not render in {texts:?}"
             );
+        }
+    }
+
+    #[test]
+    fn overhead_badge_glyphs_are_vertically_centered_in_pill() {
+        let ctx = eframe::egui::Context::default();
+        super::super::fonts::install_cjk_fallback(&ctx);
+
+        let sizes = [
+            (120.0_f32, 360.0_f32, 288.0_f32),
+            (160.0_f32, 480.0_f32, 384.0_f32),
+        ];
+        for count in [1usize, 4usize] {
+            for (current_size, win_w, win_h) in sizes {
+                let raw = eframe::egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(win_w, win_h))),
+                    ..Default::default()
+                };
+                let canvas = super::surface_rect(win_w, win_h);
+                let _ = ctx.run(raw, |ctx| {
+                    eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                        let painter = ui.painter();
+                        for seat_index in 0..SEAT_COUNT {
+                            let layout = super::layout_overhead_badge(
+                                painter,
+                                canvas,
+                                seat_index,
+                                count,
+                                current_size,
+                            );
+                            let center_y = layout.pill.center().y;
+                            let name_bounds = super::galley_visual_bounds(&layout.name_galley);
+                            let name_pos_y = center_y - name_bounds.center().y;
+                            let ink_top = name_pos_y + name_bounds.top();
+                            let ink_bottom = name_pos_y + name_bounds.bottom();
+                            assert!(
+                                ((ink_top + ink_bottom) * 0.5 - center_y).abs() < 0.5,
+                                "seat={seat_index} count={count} size={current_size} name not centered"
+                            );
+                            assert!(
+                                ink_top >= layout.pill.top() && ink_bottom <= layout.pill.bottom(),
+                                "seat={seat_index} count={count} size={current_size} name [{ink_top}, {ink_bottom}] outside pill [{}, {}]",
+                                layout.pill.top(),
+                                layout.pill.bottom()
+                            );
+                            if let Some(count_galley) = &layout.count_galley {
+                                let count_bounds = super::galley_visual_bounds(count_galley);
+                                let count_pos_y = center_y - count_bounds.center().y;
+                                let c_top = count_pos_y + count_bounds.top();
+                                let c_bottom = count_pos_y + count_bounds.bottom();
+                                assert!(
+                                    ((c_top + c_bottom) * 0.5 - center_y).abs() < 0.5,
+                                    "seat={seat_index} count={count} size={current_size} count not centered"
+                                );
+                                assert!(
+                                    c_top >= layout.pill.top() && c_bottom <= layout.pill.bottom(),
+                                    "seat={seat_index} count={count} size={current_size} count [{c_top}, {c_bottom}] outside pill [{}, {}]",
+                                    layout.pill.top(),
+                                    layout.pill.bottom()
+                                );
+                            }
+                        }
+                    });
+                });
+            }
         }
     }
 

@@ -1,7 +1,7 @@
 use eframe::egui;
 
 const CJK_FONT_NAME: &str = "cjk_fallback";
-const CJK_PROBE_TEXT: &str = "主控观察者议会先知设计师探索者修复者外援";
+const CJK_PROBE_TEXT: &str = "总控视觉圆桌顾问设计调研研发外援";
 
 fn system_cjk_candidates() -> &'static [(&'static str, u32)] {
     #[cfg(target_os = "macos")]
@@ -94,6 +94,10 @@ fn install_cjk_fallback_from(ctx: &egui::Context, candidates: &[(&str, u32)]) ->
         let Some(font_data) = probe_cjk_font(bytes, index) else {
             continue;
         };
+        let font_data = font_data.tweak(egui::FontTweak {
+            y_offset_factor: 0.08,
+            ..Default::default()
+        });
 
         let mut defs = egui::FontDefinitions::default();
         defs.font_data.insert(CJK_FONT_NAME.to_owned(), font_data);
