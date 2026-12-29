@@ -368,6 +368,7 @@ impl CompanionApp {
             shell_wake_ctx.request_repaint();
         });
 
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
         fonts::install_cjk_fallback_async(cc.egui_ctx.clone());
         let office_art = office::art::Art::load_fast(&cc.egui_ctx);
         let office_reports_enabled = office_art

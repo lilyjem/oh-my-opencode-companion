@@ -414,6 +414,7 @@ pub(super) fn render_companion_menu(
                 return;
             }
 
+            popup_ctx.set_theme(egui::Theme::Dark);
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::none()

@@ -1028,3 +1028,62 @@ fn embedded_popup_never_reveals_focuses_or_drags_the_root_window() {
         assert!(is_open(&ctx));
     }
 }
+
+#[test]
+fn popup_stays_dark_when_system_theme_is_light() {
+    native_test(|| {
+        let popup = NativePopup::new();
+        let light_input = |viewport_id, focused| {
+            let mut raw = input(viewport_id, focused, vec![]);
+            raw.system_theme = Some(egui::Theme::Light);
+            raw
+        };
+
+        open_companion_menu_with_monitors(&popup.ctx, egui::pos2(20.0, 20.0), None);
+        popup.frame_with_root(
+            light_input(ViewportId::ROOT, true),
+            light_input(popup_id(), false),
+        );
+        let revealed = popup.frame_with_root(
+            light_input(ViewportId::ROOT, true),
+            light_input(popup_id(), true),
+        );
+
+        assert_eq!(popup.ctx.theme(), egui::Theme::Dark);
+        assert!(popup.ctx.style().visuals.dark_mode);
+
+        let dark_visuals = egui::Visuals::dark();
+        let title_color = revealed
+            .child_output
+            .shapes
+            .iter()
+            .find_map(|clipped| {
+                if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                    if text.galley.text() == "伴侣设置" {
+                        return Some(text.galley.job.sections[0].format.color);
+                    }
+                }
+                None
+            })
+            .expect("popup title text");
+        assert_eq!(title_color, dark_visuals.strong_text_color());
+
+        let close_bounds = popup_text_bounds(&revealed, "×");
+        let close_fill = revealed
+            .child_output
+            .shapes
+            .iter()
+            .filter_map(|clipped| {
+                if let egui::epaint::Shape::Rect(rect) = &clipped.shape {
+                    if rect.rect.contains_rect(close_bounds) {
+                        return Some((rect.rect.area(), rect.fill));
+                    }
+                }
+                None
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, fill)| fill)
+            .expect("close button rect");
+        assert_eq!(close_fill, dark_visuals.widgets.inactive.weak_bg_fill);
+    });
+}
